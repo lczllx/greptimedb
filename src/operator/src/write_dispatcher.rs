@@ -13,7 +13,9 @@
 // limitations under the License.
 
 mod attribution;
+mod capture;
 mod options;
+mod owner;
 mod progress;
 #[cfg(test)]
 mod tests;
@@ -44,7 +46,11 @@ use table::table_name::TableName;
 use tokio_util::sync::CancellationToken;
 
 pub use self::attribution::WriteAttribution;
+pub use self::capture::{FirstRoundEntry, FirstRoundOutcome, FirstRoundReport};
 pub use self::options::WriteRetryOptions;
+pub use self::owner::{
+    FirstRoundSink, NoopFirstRoundSink, OriginalPathSelector, OwnerSelection, RetryOwnerSelector,
+};
 pub use self::progress::TrackedWrite;
 use crate::error::{self, FindRegionLeaderSnafu, RequestRegionSnafu};
 use crate::req_convert::TablePartitioner;
@@ -54,6 +60,11 @@ pub struct WriteDispatcher {
     node_manager: NodeManagerRef,
     partition_manager: PartitionRuleManagerRef,
     retry: Option<WriteRetry>,
+    /// Selects the call-level retry owner; defaults to [`OriginalPathSelector`].
+    retry_owner: Arc<dyn RetryOwnerSelector>,
+    /// Receives complete first-round reports of queue-owned calls; defaults to
+    /// [`NoopFirstRoundSink`].
+    first_round_sink: Arc<dyn FirstRoundSink>,
 }
 
 /// Shared reference to a [`WriteDispatcher`].
@@ -77,7 +88,33 @@ impl WriteDispatcher {
             node_manager,
             partition_manager,
             retry: None,
+            retry_owner: Arc::new(OriginalPathSelector),
+            first_round_sink: Arc::new(NoopFirstRoundSink),
         }
+    }
+
+    /// Installs the call-level retry-owner seam and the first-round sink.
+    ///
+    /// Without this, every call stays on [`OwnerSelection::OriginalPath`] and
+    /// first-round reports are discarded.
+    pub fn with_capture(
+        mut self,
+        retry_owner: Arc<dyn RetryOwnerSelector>,
+        first_round_sink: Arc<dyn FirstRoundSink>,
+    ) -> Self {
+        self.retry_owner = retry_owner;
+        self.first_round_sink = first_round_sink;
+        self
+    }
+
+    /// Selects the retry owner for one call before any Region write RPC.
+    pub(crate) fn select_retry_owner(&self, requests: &[RegionRequest]) -> OwnerSelection {
+        self.retry_owner.select(requests)
+    }
+
+    /// Hands off the complete first-round report of a queue-owned call.
+    pub(crate) fn handoff_first_round(&self, report: FirstRoundReport) {
+        self.first_round_sink.handoff(report);
     }
 
     /// Enables shared remote sends and retries using frontend configuration and caches.

@@ -98,7 +98,8 @@ use tokio_util::sync::CancellationToken;
 use crate::batcher::PendingRowsBatcher;
 use crate::error::{
     CatalogSnafu, ColumnOptionsSnafu, CreatePartitionRulesSnafu, InvalidInsertRequestSnafu,
-    JoinTaskSnafu, RequestInsertsSnafu, Result, TableNotFoundSnafu, WriteRejectedSnafu,
+    JoinTaskSnafu, RequestInsertsSnafu, Result, TableNotFoundSnafu, WriteQueueUnavailableSnafu,
+    WriteRejectedSnafu,
 };
 use crate::expr_helper;
 use crate::region_req_factory::RegionRequestFactory;
@@ -109,7 +110,7 @@ use crate::req_convert::insert::{
 };
 use crate::statement::StatementExecutor;
 use crate::statement::ddl::is_retention_ttl;
-use crate::write_dispatcher::{WriteDispatcher, WriteDispatcherRef};
+use crate::write_dispatcher::{OwnerSelection, WriteDispatcher, WriteDispatcherRef};
 
 pub struct Inserter {
     catalog_manager: CatalogManagerRef,
@@ -1222,20 +1223,57 @@ impl Inserter {
             return Ok(Output::new(OutputData::AffectedRows(rows), meta));
         }
         let request = request_factory.build_insert(normal_requests);
-        let writes = dispatcher.prepare(vec![request]).await?;
-        // Dropping the caller stops retries without abandoning in-flight writes.
-        let cancellation = CancellationToken::new();
-        let _guard = cancellation.clone().drop_guard();
-        let progress = ctx.write_progress().cloned();
-        let affected_rows = common_runtime::spawn_global(async move {
-            dispatcher
-                .execute_with_progress(writes, None, Some(&cancellation), progress)
+        // Call-level retry-owner selection runs before any Region write RPC and
+        // decides the whole call. Per-Region publication is a later, separate
+        // step owned by the queue runtime.
+        let affected_rows = match dispatcher.select_retry_owner(std::slice::from_ref(&request)) {
+            OwnerSelection::PreDispatchUnavailable => {
+                // Fail closed without dispatch: no Region write RPC has been
+                // issued, so the caller may resubmit the whole call.
+                return WriteQueueUnavailableSnafu {}.fail();
+            }
+            OwnerSelection::OriginalPath => {
+                let writes = dispatcher.prepare(vec![request]).await?;
+                // Dropping the caller stops retries without abandoning in-flight writes.
+                let cancellation = CancellationToken::new();
+                let _guard = cancellation.clone().drop_guard();
+                let progress = ctx.write_progress().cloned();
+                common_runtime::spawn_global(async move {
+                    dispatcher
+                        .execute_with_progress(writes, None, Some(&cancellation), progress)
+                        .await
+                })
                 .await
-        })
-        .await
-        .context(JoinTaskSnafu)?
-        .context(RequestInsertsSnafu)?
-        .affected_rows;
+                .context(JoinTaskSnafu)?
+                .context(RequestInsertsSnafu)?
+                .affected_rows
+            }
+            OwnerSelection::Queue => {
+                // Once selected, the queue is the sole retry owner: capture the
+                // first round exactly once and never fall back to inline retry.
+                let progress = ctx.write_progress().cloned();
+                common_runtime::spawn_global(async move {
+                    match dispatcher
+                        .capture_first_round(vec![request], progress)
+                        .await
+                    {
+                        Ok(captured) => {
+                            // Only a complete per-Region report exists here, and
+                            // handoff happens before the caller observes the
+                            // first-round result, so a detached caller cannot
+                            // drop a report for a queue-owned call.
+                            dispatcher.handoff_first_round(captured.report);
+                            captured.result
+                        }
+                        Err(error) => Err(error),
+                    }
+                })
+                .await
+                .context(JoinTaskSnafu)?
+                .context(RequestInsertsSnafu)?
+                .affected_rows
+            }
+        };
         crate::metrics::DIST_INGEST_ROW_COUNT
             .with_label_values(&[ctx.get_db_string().as_str()])
             .inc_by(affected_rows as u64);
@@ -2994,7 +3032,8 @@ fn release_mirror_pending_rows(mirror_pending_rows: &AtomicU64, rows: u64) {
 mod tests {
     use std::future::Future;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::task::Poll;
 
     use api::helper::ColumnDataTypeWrapper;
@@ -3029,7 +3068,10 @@ mod tests {
     use crate::test_util::{
         create_partition_rule_manager, new_test_table_info, prepare_mocked_backend,
     };
-    use crate::write_dispatcher::{TrackedWrite, WriteRetryOptions};
+    use crate::write_dispatcher::{
+        FirstRoundOutcome, FirstRoundReport, FirstRoundSink, OwnerSelection, RetryOwnerSelector,
+        TrackedWrite, WriteRetryOptions,
+    };
 
     async fn cache_test_flow(cache: &TableFlownodeSetCacheRef, flow: CreateFlow) {
         cache.get_many(&flow.source_table_ids).await.unwrap();
@@ -5295,5 +5337,381 @@ mod tests {
         assert_eq!(winners.len(), 1);
         let residual = concurrent.events.swap(0, Ordering::Relaxed);
         assert_eq!(winners[0] + residual, 8);
+    }
+
+    #[derive(Clone)]
+    struct RetryingDatanodeHandler {
+        calls: Arc<AtomicUsize>,
+        partial_result: Arc<Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Datanode for RetryingDatanodeHandler {
+        async fn handle_request(
+            &self,
+            request: Arc<api::v1::region::RegionRequest>,
+        ) -> common_meta::error::Result<RegionResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let partial = request
+                .header
+                .as_ref()
+                .and_then(|header| header.query_context.as_ref())
+                .is_some_and(|context| {
+                    context
+                        .extensions
+                        .get(api::region::ACCEPT_PARTIAL_RESULT)
+                        .is_some_and(|value| value == "true")
+                });
+            self.partial_result.lock().unwrap().push(partial);
+            let Some(api::v1::region::region_request::Body::Inserts(requests)) = &request.body
+            else {
+                panic!("expected inserts");
+            };
+            let region = RegionId::from(requests.requests[0].region_id).region_number();
+            if region == 2 {
+                Err(common_meta::error::Error::retry_later(MockError::new(
+                    StatusCode::RegionBusy,
+                )))
+            } else {
+                let rows = requests
+                    .requests
+                    .iter()
+                    .map(|request| request.rows.as_ref().map_or(0, |rows| rows.rows.len()))
+                    .sum();
+                Ok(RegionResponse::new(rows))
+            }
+        }
+
+        async fn handle_query(
+            &self,
+            _request: common_query::request::QueryRequest,
+        ) -> common_meta::error::Result<common_recordbatch::SendableRecordBatchStream> {
+            unreachable!()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DatanodeManager for RetryingDatanodeHandler {
+        async fn datanode(&self, _peer: &Peer) -> DatanodeRef {
+            Arc::new(self.clone())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FlownodeManager for RetryingDatanodeHandler {
+        async fn flownode(&self, _peer: &Peer) -> FlownodeRef {
+            unreachable!()
+        }
+    }
+
+    struct FixedOwnerSelector(OwnerSelection);
+
+    impl RetryOwnerSelector for FixedOwnerSelector {
+        fn select(&self, _requests: &[api::v1::region::RegionRequest]) -> OwnerSelection {
+            self.0
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingFirstRoundSink {
+        reports: Mutex<Vec<FirstRoundReport>>,
+    }
+
+    impl FirstRoundSink for RecordingFirstRoundSink {
+        fn handoff(&self, report: FirstRoundReport) {
+            self.reports.lock().unwrap().push(report);
+        }
+    }
+
+    impl RecordingFirstRoundSink {
+        fn take(&self) -> Vec<FirstRoundReport> {
+            let mut reports = self.reports.lock().unwrap();
+            std::mem::take(&mut *reports)
+        }
+    }
+
+    fn region_insert_requests(regions: &[u32]) -> InstantAndNormalInsertRequests {
+        InstantAndNormalInsertRequests {
+            normal_requests: RegionInsertRequests {
+                requests: regions
+                    .iter()
+                    .map(|region| RegionInsertRequest {
+                        region_id: RegionId::new(1, *region).as_u64(),
+                        rows: Some(Rows {
+                            schema: vec![],
+                            rows: vec![Row { values: vec![] }],
+                        }),
+                        ..Default::default()
+                    })
+                    .collect(),
+            },
+            instant_requests: RegionInsertRequests::default(),
+        }
+    }
+
+    fn with_owner_selection(
+        inserter: Inserter,
+        node_manager: common_meta::node_manager::NodeManagerRef,
+        selection: OwnerSelection,
+        sink: Arc<RecordingFirstRoundSink>,
+        max_retries: usize,
+    ) -> Inserter {
+        let dispatcher = Arc::new(
+            WriteDispatcher::new(node_manager, inserter.partition_manager.clone())
+                .with_retry(
+                    WriteRetryOptions {
+                        max_retries,
+                        initial_backoff: Duration::ZERO,
+                        max_backoff: Duration::ZERO,
+                        ..Default::default()
+                    },
+                    inserter.catalog_manager.clone(),
+                    Arc::new(DummyCacheInvalidator),
+                )
+                .with_capture(Arc::new(FixedOwnerSelector(selection)), sink),
+        );
+        inserter.with_write_dispatcher(dispatcher)
+    }
+
+    #[tokio::test]
+    async fn test_pre_dispatch_unavailable_sends_no_region_rpc() {
+        let inserter = batcher_test_inserter().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let partial_result = Arc::new(Mutex::new(Vec::new()));
+        let node_manager = Arc::new(RetryingDatanodeHandler {
+            calls: calls.clone(),
+            partial_result: partial_result.clone(),
+        });
+        let sink = Arc::new(RecordingFirstRoundSink::default());
+        let inserter = with_owner_selection(
+            inserter,
+            node_manager,
+            OwnerSelection::PreDispatchUnavailable,
+            sink.clone(),
+            2,
+        );
+        let table_infos = HashMap::from_iter([(
+            1,
+            Arc::new(new_test_table_info(1, "table_1", [1].into_iter())),
+        )]);
+        let result = inserter
+            .do_request(
+                region_insert_requests(&[1, 2]),
+                &table_infos,
+                &QueryContext::arc(),
+            )
+            .await;
+        let Err(error) = result else {
+            panic!("pre-dispatch rejection must fail the call");
+        };
+        assert!(matches!(
+            error,
+            crate::error::Error::WriteQueueUnavailable { .. }
+        ));
+        assert_eq!(StatusCode::TableUnavailable, error.status_code());
+        assert_eq!(RetryHint::Retryable, error.retry_hint());
+        assert_eq!(0, calls.load(Ordering::SeqCst));
+        assert!(partial_result.lock().unwrap().is_empty());
+        assert!(sink.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_queue_selection_captures_first_round_without_inline_retry() {
+        let inserter = batcher_test_inserter().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let partial_result = Arc::new(Mutex::new(Vec::new()));
+        let node_manager = Arc::new(RetryingDatanodeHandler {
+            calls: calls.clone(),
+            partial_result: partial_result.clone(),
+        });
+        let sink = Arc::new(RecordingFirstRoundSink::default());
+        let inserter = with_owner_selection(
+            inserter,
+            node_manager,
+            OwnerSelection::Queue,
+            sink.clone(),
+            2,
+        );
+        let table_infos = HashMap::from_iter([(
+            1,
+            Arc::new(new_test_table_info(1, "table_1", [1].into_iter())),
+        )]);
+        let result = inserter
+            .do_request(
+                region_insert_requests(&[1, 2]),
+                &table_infos,
+                &QueryContext::arc(),
+            )
+            .await;
+        let Err(error) = result else {
+            panic!("the failed Region must fail the call");
+        };
+        assert!(matches!(error, crate::error::Error::RequestInserts { .. }));
+        assert_eq!(
+            2,
+            calls.load(Ordering::SeqCst),
+            "queue ownership must not retry inline"
+        );
+        assert!(
+            partial_result
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|partial| *partial),
+            "capture must ask for per-entry results"
+        );
+        let reports = sink.take();
+        assert_eq!(1, reports.len(), "the queue owns the call exactly once");
+        let entries = &reports[0].entries;
+        assert_eq!(2, entries.len());
+        assert_eq!(0, entries[0].ordinal);
+        assert_eq!(RegionId::new(1, 1), entries[0].region_id);
+        assert!(matches!(
+            entries[0].outcome,
+            FirstRoundOutcome::Applied { affected_rows: 1 }
+        ));
+        assert_eq!(1, entries[1].ordinal);
+        assert_eq!(RegionId::new(1, 2), entries[1].region_id);
+        assert!(matches!(
+            entries[1].outcome,
+            FirstRoundOutcome::Unknown {
+                hint: RetryHint::Retryable
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_original_path_keeps_inline_retry_and_skips_handoff() {
+        let inserter = batcher_test_inserter().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let partial_result = Arc::new(Mutex::new(Vec::new()));
+        let node_manager = Arc::new(RetryingDatanodeHandler {
+            calls: calls.clone(),
+            partial_result,
+        });
+        let sink = Arc::new(RecordingFirstRoundSink::default());
+        let inserter = with_owner_selection(
+            inserter,
+            node_manager,
+            OwnerSelection::OriginalPath,
+            sink.clone(),
+            2,
+        );
+        let table_infos = HashMap::from_iter([(
+            1,
+            Arc::new(new_test_table_info(1, "table_1", [1].into_iter())),
+        )]);
+        let result = inserter
+            .do_request(
+                region_insert_requests(&[1, 2]),
+                &table_infos,
+                &QueryContext::arc(),
+            )
+            .await;
+        let Err(error) = result else {
+            panic!("the failed Region must fail the call");
+        };
+        assert!(matches!(error, crate::error::Error::RequestInserts { .. }));
+        assert_eq!(
+            4,
+            calls.load(Ordering::SeqCst),
+            "the original path keeps the configured inline retries"
+        );
+        assert!(sink.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_queue_selection_without_complete_report_does_not_handoff() {
+        let inserter = batcher_test_inserter().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let partial_result = Arc::new(Mutex::new(Vec::new()));
+        let node_manager = Arc::new(RetryingDatanodeHandler {
+            calls: calls.clone(),
+            partial_result,
+        });
+        let sink = Arc::new(RecordingFirstRoundSink::default());
+        let inserter = with_owner_selection(
+            inserter,
+            node_manager,
+            OwnerSelection::Queue,
+            sink.clone(),
+            2,
+        );
+        let table_infos = HashMap::from_iter([(
+            1,
+            Arc::new(new_test_table_info(1, "table_1", [1].into_iter())),
+        )]);
+        // Region 199 has no route, so capture fails before any RPC and before a
+        // report exists.
+        let result = inserter
+            .do_request(
+                region_insert_requests(&[199]),
+                &table_infos,
+                &QueryContext::arc(),
+            )
+            .await;
+        let Err(error) = result else {
+            panic!("an unroutable Region must fail the call");
+        };
+        assert!(matches!(error, crate::error::Error::RequestInserts { .. }));
+        assert_eq!(0, calls.load(Ordering::SeqCst));
+        assert!(sink.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_queue_handoff_survives_caller_cancellation() {
+        let inserter = batcher_test_inserter().await;
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let (completed, mut completions) = mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        let node_manager = Arc::new(GatedDatanodeHandler {
+            started,
+            completed,
+            release: release.clone(),
+        });
+        let sink = Arc::new(RecordingFirstRoundSink::default());
+        let dispatcher = Arc::new(
+            WriteDispatcher::new(node_manager, inserter.partition_manager.clone()).with_capture(
+                Arc::new(FixedOwnerSelector(OwnerSelection::Queue)),
+                sink.clone(),
+            ),
+        );
+        let inserter = inserter.with_write_dispatcher(dispatcher);
+        let table_infos = HashMap::from_iter([(
+            1,
+            Arc::new(new_test_table_info(1, "table_1", [1].into_iter())),
+        )]);
+        let ctx = QueryContext::arc();
+        let caller = tokio::spawn(async move {
+            inserter
+                .do_request(region_insert_requests(&[1]), &table_infos, &ctx)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), starts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        release.add_permits(1);
+        // Closing the channel proves the detached capture has finished, which
+        // includes the handoff of the complete report.
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut regions = Vec::new();
+            while let Some(region) = completions.recv().await {
+                regions.push(region);
+            }
+            regions
+        })
+        .await
+        .unwrap();
+        assert_eq!(completed, vec![1]);
+        let reports = sink.take();
+        assert_eq!(1, reports.len());
+        assert_eq!(1, reports[0].entries.len());
+        assert!(matches!(
+            reports[0].entries[0].outcome,
+            FirstRoundOutcome::Applied { affected_rows: 1 }
+        ));
     }
 }

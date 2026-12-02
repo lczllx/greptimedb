@@ -133,6 +133,12 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Write retry queue is unavailable before dispatch"))]
+    WriteQueueUnavailable {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to insert data"))]
     RequestInserts {
         #[snafu(implicit)]
@@ -1146,6 +1152,7 @@ impl ErrorExt for Error {
             Error::External { source, .. } => source.status_code(),
             Error::BatchFlush { source, .. } => source.status_code(),
             Error::WriteRejected { .. } => StatusCode::RateLimited,
+            Error::WriteQueueUnavailable { .. } => StatusCode::TableUnavailable,
             Error::FindTablePartitionRule { source, .. }
             | Error::SplitInsert { source, .. }
             | Error::SplitDelete { source, .. }
@@ -1213,6 +1220,7 @@ impl ErrorExt for Error {
         match self {
             Error::ReadObject { error, .. } => retry_hint_from_opendal_error(error),
             Error::ReadParquetMetadata { .. } | Error::WriteRejected { .. } => RetryHint::Retryable,
+            Error::WriteQueueUnavailable { .. } => RetryHint::Retryable,
             Error::InvalidateTableCache { source, .. }
             | Error::ExecuteDdl { source, .. }
             | Error::RequestInserts { source, .. }
