@@ -1925,6 +1925,7 @@ dependencies = [
  "futures",
  "futures-util",
  "humantime",
+ "hyper-util",
  "lazy_static",
  "moka",
  "parking_lot 0.12.4",
