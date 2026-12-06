@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod attribution;
+mod capture;
 mod options;
 mod progress;
 #[cfg(test)]
@@ -44,6 +45,10 @@ use table::table_name::TableName;
 use tokio_util::sync::CancellationToken;
 
 pub use self::attribution::WriteAttribution;
+pub use self::capture::{
+    CapturedFirstRound, FirstRoundEntry, FirstRoundOutcome, FirstRoundReport, PreparedAttempt,
+    PreparedFirstRound,
+};
 pub use self::options::WriteRetryOptions;
 pub use self::progress::TrackedWrite;
 use crate::error::{self, FindRegionLeaderSnafu, RequestRegionSnafu};
