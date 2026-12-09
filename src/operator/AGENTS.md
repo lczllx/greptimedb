@@ -19,13 +19,17 @@ insert/delete routing.
 | Region requests | `src/operator/src/region_req_factory.rs` | Region-level DDL/DML request construction |
 | Procedures | `src/operator/src/procedure.rs` | Metasrv procedure administration |
 | Flow | `src/operator/src/flow.rs`, `src/operator/src/statement/ddl.rs` | Flow requests and internal mode selection |
-| Write queue foundation | `src/operator/src/write_queue.rs`, `src/operator/src/write_queue/` | Memory budget and charge guards, queue lifecycle, settlement evidence |
+| Write queue foundation | `src/operator/src/write_queue.rs`, `src/operator/src/write_queue/` | Memory budget and charge guards, queue lifecycle, settlement evidence, retry records and retained request ownership |
 
 ## Write queue foundation
 
-`write_queue` is a foundation layer only. Record, completion and admission
-layers may depend on it, but it must not depend on those ownership layers.
-See `write_queue.rs` for the accounting and settlement contracts.
+`write_queue` is a foundation layer only. It declares `ledger`, `state`,
+`settlement` and `record`; dependencies point one way: `record` depends on
+`ledger`, and the still-absent completion and admission layers will depend on
+`record` and `settlement`. It provides no admission, completion, queue store,
+replay runtime, worker, transport submission or frontend wiring, and the queue
+is not operational. See `write_queue.rs` for the accounting and settlement
+contracts.
 
 ## Change coupling
 
@@ -64,5 +68,5 @@ them when combining submissions so callers can distinguish admission from succes
 ### Write queue tests
 
 - Keep module-local tests alongside their implementations in `ledger.rs`,
-  `state.rs`, and `settlement.rs`.
+  `state.rs`, `settlement.rs`, and `record.rs`.
 - Keep tests close to the ownership layer they exercise.
