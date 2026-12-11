@@ -500,9 +500,9 @@ impl AdmittedRecord {
     /// first attempt unwound.
     fn release_retained(&mut self) {
         if let Some(mut record) = self.record.take() {
-            let charge = record.take_charge();
+            let estimate = record.take_exclusive_estimate();
             drop(record);
-            drop(charge);
+            drop(estimate);
         }
         drop(self.record_charge.take());
         drop(self.payload.take());
