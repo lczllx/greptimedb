@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod attribution;
 mod options;
 mod progress;
 #[cfg(test)]
@@ -43,11 +42,11 @@ use store_api::storage::RegionId;
 use table::table_name::TableName;
 use tokio_util::sync::CancellationToken;
 
-pub use self::attribution::WriteAttribution;
 pub use self::options::WriteRetryOptions;
 pub use self::progress::TrackedWrite;
 use crate::error::{self, FindRegionLeaderSnafu, RequestRegionSnafu};
 use crate::req_convert::TablePartitioner;
+use crate::write_request::{WriteAttribution, write_request_target, write_row_count};
 
 /// Dispatches already partitioned writes, retaining only failed payloads for retries.
 pub struct WriteDispatcher {
@@ -773,24 +772,6 @@ fn acknowledged(response: RegionResponse, attribution: &WriteAttribution) -> Wri
     }
 }
 
-pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
-    match &request.body {
-        Some(Body::Inserts(inserts)) => inserts
-            .requests
-            .iter()
-            .filter_map(|request| request.rows.as_ref())
-            .map(|rows| rows.rows.len())
-            .sum(),
-        Some(Body::Deletes(deletes)) => deletes
-            .requests
-            .iter()
-            .filter_map(|request| request.rows.as_ref())
-            .map(|rows| rows.rows.len())
-            .sum(),
-        _ => 0,
-    }
-}
-
 fn direct_attribution(
     request: &RegionRequest,
     progress: Option<Arc<WriteProgress>>,
@@ -912,22 +893,12 @@ fn split_request(request: RegionRequest) -> Vec<RegionRequest> {
 }
 
 fn write_region_id(request: &RegionRequest) -> Result<RegionId> {
-    let region_id = match &request.body {
-        Some(Body::Inserts(inserts)) => match inserts.requests.as_slice() {
-            [request] => Some(request.region_id),
-            _ => None,
-        },
-        Some(Body::Deletes(deletes)) => match deletes.requests.as_slice() {
-            [request] => Some(request.region_id),
-            _ => None,
-        },
-        Some(Body::BulkInsert(bulk)) => Some(bulk.region_id),
-        _ => None,
-    };
-    region_id.map(RegionId::from_u64).ok_or_else(|| {
-        UnexpectedSnafu {
-            err_msg: "Expected a single-region write request",
-        }
-        .build()
-    })
+    write_request_target(request)
+        .map(|target| target.region_id)
+        .map_err(|_| {
+            UnexpectedSnafu {
+                err_msg: "Expected a single-region write request",
+            }
+            .build()
+        })
 }

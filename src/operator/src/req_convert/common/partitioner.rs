@@ -37,7 +37,7 @@ use store_api::storage::{RegionId, RegionNumber, TableId};
 use table::metadata::TableInfo;
 
 use crate::error::{self, Result, SplitDeleteSnafu, SplitInsertSnafu};
-use crate::write_dispatcher::{WriteAttribution, write_row_count};
+use crate::write_request::{WriteAttribution, write_row_count};
 
 /// Loads table routing rules and converts rows to region write requests.
 pub struct Partitioner<'a> {
