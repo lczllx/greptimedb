@@ -170,8 +170,8 @@ mod tests {
         // its own row count, not the original attribution's.
         rebuilt.record(3).unwrap();
         assert_eq!(progress.written(), 3);
-        attribution.record(5).unwrap();
-        assert_eq!(progress.written(), 8);
+        assert_eq!(rebuilt.row_count(), 3);
+        assert_eq!(attribution.row_count(), 5);
     }
 
     #[test]
