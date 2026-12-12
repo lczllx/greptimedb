@@ -21,31 +21,40 @@ use snafu::ensure;
 
 /// Row ownership in payload order. Kept in process memory, never encoded in an RPC.
 #[derive(Clone, Debug, Default)]
-pub struct WriteAttribution {
+pub(crate) struct WriteAttribution {
     spans: Vec<(usize, Option<Arc<WriteProgress>>)>,
 }
 
 impl WriteAttribution {
-    pub fn new(rows: usize, progress: Option<Arc<WriteProgress>>) -> Self {
+    /// Creates one span covering `rows` payload rows, owned by `progress`.
+    /// The span is untracked when no progress owner is supplied.
+    pub(crate) fn new(rows: usize, progress: Option<Arc<WriteProgress>>) -> Self {
         Self {
             spans: vec![(rows, progress)],
         }
     }
 
-    pub fn extend(&mut self, other: Self) {
+    /// Appends another attribution's spans after this one.
+    ///
+    /// Only the tests build a shared ownership from several spans; routing and
+    /// retries keep each attribution as one span.
+    #[cfg(test)]
+    pub(crate) fn extend(&mut self, other: Self) {
         self.spans.extend(other.spans);
     }
 
-    pub fn row_count(&self) -> usize {
+    /// Returns the total number of rows this attribution covers.
+    pub(crate) fn row_count(&self) -> usize {
         self.spans.iter().map(|(rows, _)| rows).sum()
     }
 
-    pub fn is_tracked(&self) -> bool {
+    /// Returns whether any span carries a progress owner.
+    pub(crate) fn is_tracked(&self) -> bool {
         self.spans.iter().any(|(_, progress)| progress.is_some())
     }
 
     /// Selects ownership using the exact mask applied to the Arrow payload.
-    pub fn filter(&self, mask: &RegionMask) -> Result<Self> {
+    pub(crate) fn filter(&self, mask: &RegionMask) -> Result<Self> {
         ensure!(
             self.row_count() == mask.array().len(),
             UnexpectedSnafu {
@@ -112,7 +121,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ownership_survives_filtering_and_repartition() {
+    fn test_attribution_children_record_their_own_rows() {
+        let progress = Arc::new(WriteProgress::default());
+        let attribution = WriteAttribution::new(5, Some(Arc::clone(&progress)));
+        let first = attribution
+            .filter(&RegionMask::new(
+                BooleanArray::from(vec![true, false, true, true, false]),
+                3,
+            ))
+            .unwrap();
+        let second = attribution
+            .filter(&RegionMask::new(
+                BooleanArray::from(vec![false, true, false, false, true]),
+                2,
+            ))
+            .unwrap();
+
+        // Each child covers exactly the rows its mask selected.
+        assert_eq!(first.row_count(), 3);
+        assert_eq!(second.row_count(), 2);
+        assert!(first.is_tracked());
+        assert!(second.is_tracked());
+
+        // A child acknowledges only its own rows, and the original owner
+        // accumulates both acknowledgements.
+        first.record(3).unwrap();
+        assert_eq!(progress.written(), 3);
+        second.record(2).unwrap();
+        assert_eq!(progress.written(), 5);
+    }
+
+    #[test]
+    fn test_ownership_survives_filtering_and_repartition() {
         let first = Arc::new(WriteProgress::default());
         let second = Arc::new(WriteProgress::default());
         let mut owners = WriteAttribution::new(3, Some(first.clone()));
