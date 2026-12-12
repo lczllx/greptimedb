@@ -15,17 +15,24 @@ insert/delete routing.
 | Inserts | `src/operator/src/insert.rs`, `src/operator/src/bulk_insert.rs` | Insert, auto-create/alter, routing, dispatch |
 | Deletes | `src/operator/src/delete.rs` | Delete conversion and dispatch |
 | Write dispatch | `src/operator/src/write_dispatcher.rs` | Shared insert/delete/bulk dispatch, bounded retries, route refresh and write request rebuilding |
+| Write request model | `src/operator/src/write_request.rs`, `src/operator/src/write_request/` | Single-region target extraction, row counts and process-local row attribution for prepared write requests |
 | Request conversion | `src/operator/src/req_convert.rs`, `src/operator/src/req_convert/` | Table/row/column requests to region requests |
 | Region requests | `src/operator/src/region_req_factory.rs` | Region-level DDL/DML request construction |
 | Procedures | `src/operator/src/procedure.rs` | Metasrv procedure administration |
 | Flow | `src/operator/src/flow.rs`, `src/operator/src/statement/ddl.rs` | Flow requests and internal mode selection |
-| Write queue foundation | `src/operator/src/write_queue.rs`, `src/operator/src/write_queue/` | Memory budget and charge guards, queue lifecycle, settlement evidence |
+| Write queue foundation | `src/operator/src/write_queue.rs`, `src/operator/src/write_queue/` | Memory budget and charge guards, queue lifecycle, settlement evidence, retry records and retained request ownership |
 
 ## Write queue foundation
 
-`write_queue` is a foundation layer only. Record, completion and admission
-layers may depend on it, but it must not depend on those ownership layers.
-See `write_queue.rs` for the accounting and settlement contracts.
+`write_queue` is a foundation layer only. It declares `ledger`, `state`,
+`settlement` and `record`; dependencies point one way: `record` depends on
+`ledger` and on the `write_request` helpers, and the still-absent completion
+and admission layers will depend on `record` and `settlement`. `write_queue`
+does not depend on `write_dispatcher`; request facts shared by the queue and
+the dispatcher live in `write_request`. It provides no admission, completion,
+queue store, replay runtime, worker, transport submission or frontend wiring,
+and the queue is not operational. See `write_queue.rs` for the accounting and
+settlement contracts.
 
 ## Change coupling
 
@@ -64,5 +71,5 @@ them when combining submissions so callers can distinguish admission from succes
 ### Write queue tests
 
 - Keep module-local tests alongside their implementations in `ledger.rs`,
-  `state.rs`, and `settlement.rs`.
+  `state.rs`, `settlement.rs`, `record.rs`, and `write_request.rs`.
 - Keep tests close to the ownership layer they exercise.

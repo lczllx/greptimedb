@@ -26,8 +26,9 @@ use prometheus::Histogram;
 use tokio_util::sync::CancellationToken;
 
 use crate::write_dispatcher::{
-    RoutedWrite, WriteAttempt, WriteAttribution, WriteDispatcher, get_peer, write_region_id,
+    RoutedWrite, WriteAttempt, WriteDispatcher, get_peer, write_region_id,
 };
+use crate::write_request::WriteAttribution;
 
 /// A region payload and its original-input indices, in payload row order.
 /// Ownership stays local; it is never added to the schema or sent to storage.
