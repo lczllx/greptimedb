@@ -21,40 +21,36 @@ use snafu::ensure;
 
 /// Row ownership in payload order. Kept in process memory, never encoded in an RPC.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct WriteAttribution {
+pub struct WriteAttribution {
     spans: Vec<(usize, Option<Arc<WriteProgress>>)>,
 }
 
 impl WriteAttribution {
     /// Creates one span covering `rows` payload rows, owned by `progress`.
     /// The span is untracked when no progress owner is supplied.
-    pub(crate) fn new(rows: usize, progress: Option<Arc<WriteProgress>>) -> Self {
+    pub fn new(rows: usize, progress: Option<Arc<WriteProgress>>) -> Self {
         Self {
             spans: vec![(rows, progress)],
         }
     }
 
     /// Appends another attribution's spans after this one.
-    ///
-    /// Only the tests build a shared ownership from several spans; routing and
-    /// retries keep each attribution as one span.
-    #[cfg(test)]
-    pub(crate) fn extend(&mut self, other: Self) {
+    pub fn extend(&mut self, other: Self) {
         self.spans.extend(other.spans);
     }
 
     /// Returns the total number of rows this attribution covers.
-    pub(crate) fn row_count(&self) -> usize {
+    pub fn row_count(&self) -> usize {
         self.spans.iter().map(|(rows, _)| rows).sum()
     }
 
     /// Returns whether any span carries a progress owner.
-    pub(crate) fn is_tracked(&self) -> bool {
+    pub fn is_tracked(&self) -> bool {
         self.spans.iter().any(|(_, progress)| progress.is_some())
     }
 
     /// Selects ownership using the exact mask applied to the Arrow payload.
-    pub(crate) fn filter(&self, mask: &RegionMask) -> Result<Self> {
+    pub fn filter(&self, mask: &RegionMask) -> Result<Self> {
         ensure!(
             self.row_count() == mask.array().len(),
             UnexpectedSnafu {
@@ -99,7 +95,13 @@ impl WriteAttribution {
         Ok(())
     }
 
-    /// Direct row writes have one owner even when a refreshed route splits them.
+    /// Returns an attribution covering `rows` rows and owned by the same
+    /// progress owner.
+    ///
+    /// Direct row writes have one owner even when a refreshed route splits
+    /// them, so the caller passes the rebuilt request's row count. The source
+    /// attribution is left unchanged; shared ownership cannot be repartitioned
+    /// without a row mask and is rejected.
     pub(crate) fn for_rows(&self, rows: usize) -> Result<Self> {
         ensure!(
             self.spans.len() <= 1,
@@ -149,6 +151,37 @@ mod tests {
         assert_eq!(progress.written(), 3);
         second.record(2).unwrap();
         assert_eq!(progress.written(), 5);
+    }
+
+    #[test]
+    fn test_for_rows_preserves_single_owner_with_rebuilt_row_count() {
+        let progress = Arc::new(WriteProgress::default());
+        let attribution = WriteAttribution::new(5, Some(Arc::clone(&progress)));
+
+        let rebuilt = attribution.for_rows(3).unwrap();
+
+        // `for_rows` rebases the row count and keeps the original owner; it
+        // does not change the source attribution.
+        assert_eq!(rebuilt.row_count(), 3);
+        assert!(rebuilt.is_tracked());
+        assert_eq!(attribution.row_count(), 5);
+
+        // Acknowledging the rebuilt attribution advances the shared owner by
+        // its own row count, not the original attribution's.
+        rebuilt.record(3).unwrap();
+        assert_eq!(progress.written(), 3);
+        attribution.record(5).unwrap();
+        assert_eq!(progress.written(), 8);
+    }
+
+    #[test]
+    fn test_for_rows_keeps_untracked_attribution_untracked() {
+        let attribution = WriteAttribution::default();
+
+        let rebuilt = attribution.for_rows(3).unwrap();
+
+        assert_eq!(rebuilt.row_count(), 3);
+        assert!(!rebuilt.is_tracked());
     }
 
     #[test]

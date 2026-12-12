@@ -46,7 +46,8 @@ pub use self::options::WriteRetryOptions;
 pub use self::progress::TrackedWrite;
 use crate::error::{self, FindRegionLeaderSnafu, RequestRegionSnafu};
 use crate::req_convert::TablePartitioner;
-use crate::write_request::{WriteAttribution, write_request_target, write_row_count};
+pub use crate::write_request::WriteAttribution;
+use crate::write_request::{write_request_target, write_row_count};
 
 /// Dispatches already partitioned writes, retaining only failed payloads for retries.
 pub struct WriteDispatcher {
@@ -115,7 +116,7 @@ impl WriteDispatcher {
     }
 
     /// Dispatches shared batches with row ownership retained across retries.
-    pub(crate) async fn dispatch_attributed(
+    pub async fn dispatch_attributed(
         &self,
         requests: Vec<(RegionRequest, WriteAttribution)>,
         histogram: Option<Histogram>,
