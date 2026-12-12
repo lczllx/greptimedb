@@ -33,7 +33,7 @@ use api::v1::region::RegionRequest;
 use api::v1::region::region_request::Body;
 use store_api::storage::RegionId;
 
-pub(crate) use self::attribution::WriteAttribution;
+pub use self::attribution::WriteAttribution;
 
 /// The region a write request targets.
 ///
