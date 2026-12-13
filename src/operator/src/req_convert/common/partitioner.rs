@@ -687,6 +687,7 @@ mod tests {
     use partition::manager::{PartitionRuleManager, PartitionRuleManagerRef};
     use partition::multi_dim::MultiDimPartitionRule;
     use partition::partition::PartitionEvalContext;
+    use session::write_progress::WriteProgress;
     use store_api::metric_engine_consts;
 
     use super::*;
@@ -2004,5 +2005,208 @@ mod tests {
             );
             assert!(wrong.is_err());
         }
+    }
+
+    fn attributed_rows(owners: &[Arc<WriteProgress>]) -> WriteAttribution {
+        let mut attribution = WriteAttribution::new(1, Some(Arc::clone(&owners[0])));
+        for owner in &owners[1..] {
+            attribution.extend(WriteAttribution::new(1, Some(Arc::clone(owner))));
+        }
+        attribution
+    }
+
+    fn bulk_payload_values(request: &BulkInsertRequest) -> Vec<i32> {
+        let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &request.body else {
+            panic!("expected Arrow IPC")
+        };
+        decode_ipc(ipc)
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_preserve_payload_and_owners() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1, 20, 70, 1, 20, 70]))],
+        )
+        .unwrap();
+        let region_one = Arc::new(WriteProgress::default());
+        let region_two = Arc::new(WriteProgress::default());
+        let region_three = Arc::new(WriteProgress::default());
+        // Rows 0/3 select region 3, rows 1/4 region 2 and rows 2/5 region 1;
+        // each region's rows are owned by the progress named after it.
+        let attribution = attributed_rows(&[
+            region_three.clone(),
+            region_two.clone(),
+            region_one.clone(),
+            region_three.clone(),
+            region_two.clone(),
+            region_one.clone(),
+        ]);
+        let mut requests = partitioner
+            .partition_attributed_bulk_requests(batch, true, attribution)
+            .unwrap();
+        requests.sort_by_key(|(request, _)| RegionId::from_u64(request.region_id).region_number());
+        assert_eq!(requests.len(), 3);
+
+        let expected = [[70, 70], [20, 20], [1, 1]];
+        for (index, (request, attribution)) in requests.iter().enumerate() {
+            let region = index as u32 + 1;
+            assert_eq!(request.region_id, RegionId::new(1, region).as_u64());
+            assert!(request.skip_wal);
+            assert_eq!(
+                request.partition_expr_version.map(|v| v.value),
+                versions[&region]
+            );
+            assert_eq!(bulk_payload_values(request), expected[index].to_vec());
+            assert_eq!(attribution.row_count().unwrap(), 2);
+
+            // Acknowledging this region advances only the owner of its rows.
+            let before = [
+                region_one.written(),
+                region_two.written(),
+                region_three.written(),
+            ];
+            attribution.record(2).unwrap();
+            let after = [
+                region_one.written(),
+                region_two.written(),
+                region_three.written(),
+            ];
+            for owner_index in 0..3 {
+                let delta = after[owner_index] - before[owner_index];
+                assert_eq!(delta, if owner_index == index { 2 } else { 0 });
+            }
+        }
+        assert_eq!(region_one.written(), 2);
+        assert_eq!(region_two.written(), 2);
+        assert_eq!(region_three.written(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_skip_unselected_regions() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1, 1, 20]))],
+        )
+        .unwrap();
+        let high = Arc::new(WriteProgress::default());
+        let low = Arc::new(WriteProgress::default());
+        // Rows 0/1 select region 3 and row 2 selects region 2; region 1 selects
+        // no row and must not produce an attribution.
+        let attribution = attributed_rows(&[high.clone(), high.clone(), low.clone()]);
+        let requests = partitioner
+            .partition_attributed_bulk_requests(batch, true, attribution)
+            .unwrap();
+
+        let mut payloads = requests
+            .iter()
+            .map(|(request, attribution)| {
+                let region = RegionId::from_u64(request.region_id).region_number();
+                assert_eq!(
+                    attribution.row_count().unwrap(),
+                    bulk_payload_values(request).len()
+                );
+                (region, bulk_payload_values(request))
+            })
+            .collect::<Vec<_>>();
+        payloads.sort_unstable();
+        assert_eq!(payloads, [(2, vec![20]), (3, vec![1, 1])]);
+
+        for (request, attribution) in &requests {
+            assert!(request.skip_wal);
+            attribution
+                .record(attribution.row_count().unwrap())
+                .unwrap();
+        }
+        assert_eq!(low.written(), 1);
+        assert_eq!(high.written(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_bulk_insert_repartitions_payload_and_owners() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let region_one = Arc::new(WriteProgress::default());
+        let region_two = Arc::new(WriteProgress::default());
+        let region_three = Arc::new(WriteProgress::default());
+        // The stale route carries all three rows: 1 selects region 3, 20 region
+        // 2 and 70 region 1.
+        let attribution =
+            attributed_rows(&[region_three.clone(), region_two.clone(), region_one.clone()]);
+        let request = build_bulk_request(99, Some(0), vec![1, 20, 70]);
+        let header = request.header.clone();
+        let mut rebuilt = partitioner
+            .rebuild_attributed_write(request, &table_info, attribution)
+            .unwrap();
+        rebuilt.sort_by_key(|(request, _)| match &request.body {
+            Some(Body::BulkInsert(bulk)) => RegionId::from_u64(bulk.region_id).region_number(),
+            _ => u32::MAX,
+        });
+        assert_eq!(rebuilt.len(), 3);
+
+        let expected = [70, 20, 1];
+        for (index, (request, attribution)) in rebuilt.iter().enumerate() {
+            let region = index as u32 + 1;
+            assert_eq!(request.header, header);
+            let Some(Body::BulkInsert(bulk)) = request.body.as_ref() else {
+                panic!("expected bulk insert")
+            };
+            assert_eq!(bulk.region_id, RegionId::new(1, region).as_u64());
+            assert_eq!(
+                bulk.partition_expr_version.map(|v| v.value),
+                versions[&region]
+            );
+            assert!(bulk.skip_wal);
+            assert_eq!(bulk.aligned_schema_version, None);
+            assert_eq!(bulk_payload_values(bulk), vec![expected[index]]);
+            assert_eq!(attribution.row_count().unwrap(), 1);
+
+            // Repartitioning keeps each row's owner attached to its region.
+            let before = [
+                region_one.written(),
+                region_two.written(),
+                region_three.written(),
+            ];
+            attribution.record(1).unwrap();
+            let after = [
+                region_one.written(),
+                region_two.written(),
+                region_three.written(),
+            ];
+            for owner_index in 0..3 {
+                let delta = after[owner_index] - before[owner_index];
+                assert_eq!(delta, if owner_index == index { 1 } else { 0 });
+            }
+        }
+        assert_eq!(region_one.written(), 1);
+        assert_eq!(region_two.written(), 1);
+        assert_eq!(region_three.written(), 1);
     }
 }

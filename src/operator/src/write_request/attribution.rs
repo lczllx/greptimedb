@@ -40,8 +40,22 @@ impl WriteAttribution {
     }
 
     /// Returns the total number of rows this attribution covers.
-    pub fn row_count(&self) -> usize {
-        self.spans.iter().map(|(rows, _)| rows).sum()
+    ///
+    /// The sum is checked: a span vector whose counts exceed `usize` returns
+    /// an error instead of panicking in debug builds or wrapping in release
+    /// builds.
+    pub fn row_count(&self) -> Result<usize> {
+        let mut row_count = 0usize;
+        for (rows, _) in &self.spans {
+            let Some(next) = row_count.checked_add(*rows) else {
+                return UnexpectedSnafu {
+                    err_msg: "Write attribution row count overflows",
+                }
+                .fail();
+            };
+            row_count = next;
+        }
+        Ok(row_count)
     }
 
     /// Returns whether any span carries a progress owner.
@@ -51,8 +65,9 @@ impl WriteAttribution {
 
     /// Selects ownership using the exact mask applied to the Arrow payload.
     pub fn filter(&self, mask: &RegionMask) -> Result<Self> {
+        let row_count = self.row_count()?;
         ensure!(
-            self.row_count() == mask.array().len(),
+            row_count == mask.array().len(),
             UnexpectedSnafu {
                 err_msg: "Write ownership does not match the partition mask",
             }
@@ -75,15 +90,15 @@ impl WriteAttribution {
     /// Successful writes must acknowledge every input row, including duplicates, as
     /// Mito's `RegionWriteCtx::push_bulk` does. A partial count cannot identify owners.
     pub(crate) fn record(&self, affected_rows: usize) -> Result<()> {
+        let row_count = self.row_count()?;
         if !self.is_tracked() {
             return Ok(());
         }
         ensure!(
-            affected_rows == self.row_count(),
+            affected_rows == row_count,
             UnexpectedSnafu {
                 err_msg: format!(
-                    "Write affected {affected_rows} rows, expected {}; cannot attribute the result",
-                    self.row_count()
+                    "Write affected {affected_rows} rows, expected {row_count}; cannot attribute the result"
                 ),
             }
         );
@@ -140,8 +155,8 @@ mod tests {
             .unwrap();
 
         // Each child covers exactly the rows its mask selected.
-        assert_eq!(first.row_count(), 3);
-        assert_eq!(second.row_count(), 2);
+        assert_eq!(first.row_count().unwrap(), 3);
+        assert_eq!(second.row_count().unwrap(), 2);
         assert!(first.is_tracked());
         assert!(second.is_tracked());
 
@@ -162,16 +177,16 @@ mod tests {
 
         // `for_rows` rebases the row count and keeps the original owner; it
         // does not change the source attribution.
-        assert_eq!(rebuilt.row_count(), 3);
+        assert_eq!(rebuilt.row_count().unwrap(), 3);
         assert!(rebuilt.is_tracked());
-        assert_eq!(attribution.row_count(), 5);
+        assert_eq!(attribution.row_count().unwrap(), 5);
 
         // Acknowledging the rebuilt attribution advances the shared owner by
         // its own row count, not the original attribution's.
         rebuilt.record(3).unwrap();
         assert_eq!(progress.written(), 3);
-        assert_eq!(rebuilt.row_count(), 3);
-        assert_eq!(attribution.row_count(), 5);
+        assert_eq!(rebuilt.row_count().unwrap(), 3);
+        assert_eq!(attribution.row_count().unwrap(), 5);
     }
 
     #[test]
@@ -180,7 +195,7 @@ mod tests {
 
         let rebuilt = attribution.for_rows(3).unwrap();
 
-        assert_eq!(rebuilt.row_count(), 3);
+        assert_eq!(rebuilt.row_count().unwrap(), 3);
         assert!(!rebuilt.is_tracked());
     }
 
@@ -213,5 +228,40 @@ mod tests {
                 .filter(&RegionMask::new(BooleanArray::from(vec![true]), 1))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_row_count_rejects_span_overflow() {
+        let mut attribution = WriteAttribution::new(usize::MAX, None);
+        attribution.extend(WriteAttribution::new(1, None));
+
+        // Each span fits in `usize`, but their sum does not.
+        assert!(attribution.row_count().is_err());
+    }
+
+    #[test]
+    fn test_filter_rejects_overflowing_attribution() {
+        let mut attribution =
+            WriteAttribution::new(usize::MAX, Some(Arc::new(WriteProgress::default())));
+        attribution.extend(WriteAttribution::new(1, None));
+
+        // The overflowing total is rejected before any span indexes the mask.
+        assert!(
+            attribution
+                .filter(&RegionMask::new(BooleanArray::from(vec![true, false]), 1))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_record_rejects_overflowing_attribution_without_advancing_progress() {
+        let first = Arc::new(WriteProgress::default());
+        let second = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(usize::MAX, Some(first.clone()));
+        attribution.extend(WriteAttribution::new(1, Some(second.clone())));
+
+        assert!(attribution.record(0).is_err());
+        assert_eq!(first.written(), 0);
+        assert_eq!(second.written(), 0);
     }
 }
