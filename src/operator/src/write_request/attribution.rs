@@ -41,10 +41,19 @@ impl WriteAttribution {
 
     /// Returns the total number of rows this attribution covers.
     ///
+    /// This is the unchecked convenience accessor. It panics in debug builds
+    /// and wraps in release builds if the span counts exceed `usize`; use
+    /// [`Self::try_row_count`] on paths that must reject such an attribution.
+    pub fn row_count(&self) -> usize {
+        self.spans.iter().map(|(rows, _)| rows).sum()
+    }
+
+    /// Returns the total number of rows this attribution covers.
+    ///
     /// The sum is checked: a span vector whose counts exceed `usize` returns
     /// an error instead of panicking in debug builds or wrapping in release
     /// builds.
-    pub fn row_count(&self) -> Result<usize> {
+    pub fn try_row_count(&self) -> Result<usize> {
         let mut row_count = 0usize;
         for (rows, _) in &self.spans {
             let Some(next) = row_count.checked_add(*rows) else {
@@ -65,7 +74,7 @@ impl WriteAttribution {
 
     /// Selects ownership using the exact mask applied to the Arrow payload.
     pub fn filter(&self, mask: &RegionMask) -> Result<Self> {
-        let row_count = self.row_count()?;
+        let row_count = self.try_row_count()?;
         ensure!(
             row_count == mask.array().len(),
             UnexpectedSnafu {
@@ -90,7 +99,7 @@ impl WriteAttribution {
     /// Successful writes must acknowledge every input row, including duplicates, as
     /// Mito's `RegionWriteCtx::push_bulk` does. A partial count cannot identify owners.
     pub(crate) fn record(&self, affected_rows: usize) -> Result<()> {
-        let row_count = self.row_count()?;
+        let row_count = self.try_row_count()?;
         if !self.is_tracked() {
             return Ok(());
         }
@@ -155,8 +164,8 @@ mod tests {
             .unwrap();
 
         // Each child covers exactly the rows its mask selected.
-        assert_eq!(first.row_count().unwrap(), 3);
-        assert_eq!(second.row_count().unwrap(), 2);
+        assert_eq!(first.row_count(), 3);
+        assert_eq!(second.row_count(), 2);
         assert!(first.is_tracked());
         assert!(second.is_tracked());
 
@@ -177,16 +186,16 @@ mod tests {
 
         // `for_rows` rebases the row count and keeps the original owner; it
         // does not change the source attribution.
-        assert_eq!(rebuilt.row_count().unwrap(), 3);
+        assert_eq!(rebuilt.row_count(), 3);
         assert!(rebuilt.is_tracked());
-        assert_eq!(attribution.row_count().unwrap(), 5);
+        assert_eq!(attribution.row_count(), 5);
 
         // Acknowledging the rebuilt attribution advances the shared owner by
         // its own row count, not the original attribution's.
         rebuilt.record(3).unwrap();
         assert_eq!(progress.written(), 3);
-        assert_eq!(rebuilt.row_count().unwrap(), 3);
-        assert_eq!(attribution.row_count().unwrap(), 5);
+        assert_eq!(rebuilt.row_count(), 3);
+        assert_eq!(attribution.row_count(), 5);
     }
 
     #[test]
@@ -195,7 +204,7 @@ mod tests {
 
         let rebuilt = attribution.for_rows(3).unwrap();
 
-        assert_eq!(rebuilt.row_count().unwrap(), 3);
+        assert_eq!(rebuilt.row_count(), 3);
         assert!(!rebuilt.is_tracked());
     }
 
@@ -231,12 +240,12 @@ mod tests {
     }
 
     #[test]
-    fn test_row_count_rejects_span_overflow() {
+    fn test_try_row_count_rejects_span_overflow() {
         let mut attribution = WriteAttribution::new(usize::MAX, None);
         attribution.extend(WriteAttribution::new(1, None));
 
         // Each span fits in `usize`, but their sum does not.
-        assert!(attribution.row_count().is_err());
+        assert!(attribution.try_row_count().is_err());
     }
 
     #[test]

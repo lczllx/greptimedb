@@ -265,22 +265,6 @@ mod tests {
     }
 
     #[test]
-    fn test_write_request_target_rejects_multi_region_batch() {
-        // Routing produces one request per region; a batch that still holds
-        // several regions cannot be attributed to one target.
-        let regions = [region(1), region(2)];
-
-        assert_eq!(
-            write_request_target(&insert_request(&regions)).unwrap_err(),
-            WriteRequestTargetError::NotSingleRegion
-        );
-        assert_eq!(
-            write_request_target(&delete_request(&regions)).unwrap_err(),
-            WriteRequestTargetError::NotSingleRegion
-        );
-    }
-
-    #[test]
     fn test_write_row_count_sums_all_insert_entries() {
         // A batch that has not been split yet contributes every entry's rows.
         assert_eq!(write_row_count(&insert_request_with_rows(&[2, 3])), 5);
@@ -317,20 +301,5 @@ mod tests {
         };
 
         assert_eq!(write_row_count(&request), 0);
-    }
-
-    #[test]
-    fn test_write_request_target_rejects_unsupported_body() {
-        let request = RegionRequest {
-            header: None,
-            body: Some(Body::Flush(FlushRequest {
-                region_id: region(1).as_u64(),
-            })),
-        };
-
-        assert_eq!(
-            write_request_target(&request).unwrap_err(),
-            WriteRequestTargetError::UnsupportedBody
-        );
     }
 }

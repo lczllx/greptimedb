@@ -84,6 +84,8 @@ impl<'a> Partitioner<'a> {
 }
 
 impl TablePartitioner {
+    /// Repartitions a tracked write request, keeping each request's attribution
+    /// on the rows it carries.
     pub(crate) fn rebuild_attributed_write(
         &self,
         request: RegionRequest,
@@ -125,6 +127,10 @@ impl TablePartitioner {
             .collect()
     }
 
+    /// Routes a bulk insert together with its row ownership.
+    ///
+    /// Each returned request's Arrow payload and its attribution are selected
+    /// with the same partition mask, so their row counts stay equal.
     pub fn partition_attributed_bulk_requests(
         &self,
         batch: RecordBatch,
@@ -2073,7 +2079,7 @@ mod tests {
                 versions[&region]
             );
             assert_eq!(bulk_payload_values(request), expected[index].to_vec());
-            assert_eq!(attribution.row_count().unwrap(), 2);
+            assert_eq!(attribution.row_count(), 2);
 
             // Acknowledging this region advances only the owner of its rows.
             let before = [
@@ -2122,10 +2128,7 @@ mod tests {
             .iter()
             .map(|(request, attribution)| {
                 let region = RegionId::from_u64(request.region_id).region_number();
-                assert_eq!(
-                    attribution.row_count().unwrap(),
-                    bulk_payload_values(request).len()
-                );
+                assert_eq!(attribution.row_count(), bulk_payload_values(request).len());
                 (region, bulk_payload_values(request))
             })
             .collect::<Vec<_>>();
@@ -2134,9 +2137,7 @@ mod tests {
 
         for (request, attribution) in &requests {
             assert!(request.skip_wal);
-            attribution
-                .record(attribution.row_count().unwrap())
-                .unwrap();
+            attribution.record(attribution.row_count()).unwrap();
         }
         assert_eq!(low.written(), 1);
         assert_eq!(high.written(), 2);
@@ -2186,7 +2187,7 @@ mod tests {
             assert!(bulk.skip_wal);
             assert_eq!(bulk.aligned_schema_version, None);
             assert_eq!(bulk_payload_values(bulk), vec![expected[index]]);
-            assert_eq!(attribution.row_count().unwrap(), 1);
+            assert_eq!(attribution.row_count(), 1);
 
             // Repartitioning keeps each row's owner attached to its region.
             let before = [
