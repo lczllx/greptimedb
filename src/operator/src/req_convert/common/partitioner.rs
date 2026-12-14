@@ -2288,16 +2288,24 @@ mod tests {
         attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&second))));
         let request = build_row_request(build_rows(&[1, 20, 70]), insert, 99, Some(0));
 
+        use common_error::ext::BoxedError;
         use std::error::Error as _;
         let error = partitioner
             .rebuild_attributed_write(request, &table_info, attribution)
             .unwrap_err();
-        let source = error.source().expect("external error wraps the failure");
+        // The external wrapper carries the attribution violation as its boxed
+        // source; match the concrete error instead of its display text.
+        let boxed = error
+            .source()
+            .and_then(|source| source.downcast_ref::<BoxedError>())
+            .expect("external error wraps the rebuild failure");
+        let violation = boxed
+            .as_any()
+            .downcast_ref::<common_meta::error::Error>()
+            .expect("boxed error wraps the attribution violation");
         assert!(
-            source
-                .to_string()
-                .contains("Cannot repartition shared ownership"),
-            "unexpected error: {source}"
+            matches!(violation, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {violation}"
         );
         assert_eq!(first.written(), 0);
         assert_eq!(second.written(), 0);
