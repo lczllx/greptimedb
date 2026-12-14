@@ -2210,4 +2210,106 @@ mod tests {
         assert_eq!(region_two.written(), 1);
         assert_eq!(region_three.written(), 1);
     }
+
+    /// Rebuilds a stale three-row insert or delete through the real
+    /// partitioner and checks that every rebuilt request keeps exactly its own
+    /// rows under the original single owner.
+    async fn assert_rebuild_attributed_rows_preserves_ownership(insert: bool) {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        // The stale route names region 99 at version 0, so the rebuild must
+        // replace both the region and the partition-expression version.
+        let request = build_row_request(build_rows(&[1, 20, 70]), insert, 99, Some(0));
+
+        let rebuilt = partitioner
+            .rebuild_attributed_write(
+                request,
+                &table_info,
+                WriteAttribution::new(3, Some(Arc::clone(&progress))),
+            )
+            .unwrap();
+
+        assert_eq!(rebuilt.len(), 3);
+        let mut routed = Vec::new();
+        for (request, attribution) in &rebuilt {
+            let (id, version, rows) = row_request_parts(request);
+            let region = RegionId::from_u64(id).region_number();
+            assert_eq!(version, versions[&region]);
+            assert!(attribution.is_tracked());
+            assert_eq!(attribution.row_count(), rows.rows.len());
+            let value = match &rows.rows[0].values[0].value_data {
+                Some(ValueData::I32Value(value)) => *value,
+                _ => panic!("fixture built an i32 row"),
+            };
+            routed.push((region, rows.rows.len(), value));
+        }
+        routed.sort_unstable();
+        // Each input row is owned once, by the region the rule routed it to.
+        assert_eq!(routed, [(1, 1, 70), (2, 1, 20), (3, 1, 1)]);
+
+        for (request, attribution) in rebuilt {
+            attribution.record(write_row_count(&request)).unwrap();
+        }
+        // The rebuilt attributions all kept the original owner, and the
+        // acknowledgements add up to exactly the original three rows.
+        assert_eq!(progress.written(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_insert_preserves_row_ownership() {
+        assert_rebuild_attributed_rows_preserves_ownership(true).await;
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_delete_preserves_row_ownership() {
+        assert_rebuild_attributed_rows_preserves_ownership(false).await;
+    }
+
+    /// Rebuilds a stale three-row insert or delete carrying two owners. Direct
+    /// row writes carry no row mask, so shared ownership cannot be
+    /// repartitioned and the rebuild must fail without acknowledging rows.
+    async fn assert_rebuild_attributed_rows_rejects_multiple_owners(insert: bool) {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let first = Arc::new(WriteProgress::default());
+        let second = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&first)));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&second))));
+        let request = build_row_request(build_rows(&[1, 20, 70]), insert, 99, Some(0));
+
+        use std::error::Error as _;
+        let error = partitioner
+            .rebuild_attributed_write(request, &table_info, attribution)
+            .unwrap_err();
+        let source = error.source().expect("external error wraps the failure");
+        assert!(
+            source
+                .to_string()
+                .contains("Cannot repartition shared ownership"),
+            "unexpected error: {source}"
+        );
+        assert_eq!(first.written(), 0);
+        assert_eq!(second.written(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_insert_rejects_multiple_owners() {
+        assert_rebuild_attributed_rows_rejects_multiple_owners(true).await;
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_delete_rejects_multiple_owners() {
+        assert_rebuild_attributed_rows_rejects_multiple_owners(false).await;
+    }
 }

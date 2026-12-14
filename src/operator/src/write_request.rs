@@ -265,6 +265,16 @@ mod tests {
     }
 
     #[test]
+    fn test_write_request_target_rejects_multi_region_delete() {
+        // A delete batch still holding several regions has no unique target
+        // and must be split before it can become a record.
+        assert_eq!(
+            write_request_target(&delete_request(&[region(1), region(2)])).unwrap_err(),
+            WriteRequestTargetError::NotSingleRegion
+        );
+    }
+
+    #[test]
     fn test_write_row_count_sums_all_insert_entries() {
         // A batch that has not been split yet contributes every entry's rows.
         assert_eq!(write_row_count(&insert_request_with_rows(&[2, 3])), 5);
