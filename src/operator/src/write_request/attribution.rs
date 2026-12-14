@@ -240,6 +240,115 @@ mod tests {
     }
 
     #[test]
+    fn test_mixed_tracked_and_untracked_spans_keep_their_ownership() {
+        let owner_a = Arc::new(WriteProgress::default());
+        let owner_b = Arc::new(WriteProgress::default());
+        // Two tracked rows, then three rows without an owner, then one tracked
+        // row, appended as separate spans.
+        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&owner_a)));
+        attribution.extend(WriteAttribution::new(3, None));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&owner_b))));
+
+        // `extend` concatenates spans without merging or retagging them.
+        assert_eq!(attribution.row_count(), 6, "mixed attribution row count");
+        assert!(attribution.is_tracked());
+        assert_eq!(
+            attribution.spans.len(),
+            3,
+            "extend must keep one span per source"
+        );
+        assert_eq!(attribution.spans[0].0, 2);
+        assert!(
+            Arc::ptr_eq(attribution.spans[0].1.as_ref().unwrap(), &owner_a),
+            "first span must stay owned by owner A"
+        );
+        assert!(
+            attribution.spans[1].1.is_none(),
+            "the middle span must stay untracked"
+        );
+        assert_eq!(attribution.spans[2].0, 1);
+        assert!(
+            Arc::ptr_eq(attribution.spans[2].1.as_ref().unwrap(), &owner_b),
+            "last span must stay owned by owner B"
+        );
+
+        // The mask selects the second row of owner A, the middle row of the
+        // untracked span, and the only row of owner B, so no span is selected
+        // as a whole.
+        let mask = RegionMask::new(
+            BooleanArray::from(vec![false, true, false, true, false, true]),
+            2,
+        );
+        let selected = attribution.filter(&mask).unwrap();
+
+        // Filtering keeps exactly the rows the mask selected, with the same
+        // owners and no double counting.
+        assert_eq!(
+            selected.row_count(),
+            mask.array().true_count(),
+            "filtered row count must equal the selected rows"
+        );
+        assert_eq!(selected.spans.len(), 3, "one span per surviving owner run");
+        assert_eq!(selected.spans[0].0, 1, "owner A keeps its selected row");
+        assert!(
+            Arc::ptr_eq(selected.spans[0].1.as_ref().unwrap(), &owner_a),
+            "owner A must not be replaced or misattributed"
+        );
+        assert_eq!(selected.spans[1].0, 1);
+        assert!(
+            selected.spans[1].1.is_none(),
+            "selected untracked rows must stay untracked"
+        );
+        assert_eq!(selected.spans[2].0, 1, "owner B keeps its selected row");
+        assert!(
+            Arc::ptr_eq(selected.spans[2].1.as_ref().unwrap(), &owner_b),
+            "owner B must not be replaced or misattributed"
+        );
+        assert_eq!(
+            attribution.row_count(),
+            6,
+            "filtering must leave the source attribution unchanged"
+        );
+
+        // Recording the selected attribution advances each owner by its own
+        // selected rows only; the untracked row is acknowledged but has no
+        // owner to advance.
+        selected.record(3).unwrap();
+        assert_eq!(
+            owner_a.written(),
+            1,
+            "owner A must advance by its selected rows"
+        );
+        assert_eq!(
+            owner_b.written(),
+            1,
+            "owner B must advance by its selected rows"
+        );
+        assert_eq!(
+            owner_a.written() + owner_b.written(),
+            2,
+            "the untracked row must not be attributed to any owner"
+        );
+
+        // A mismatched acknowledgement is rejected before any owner advances.
+        let error = selected.record(2).unwrap_err();
+        assert!(
+            matches!(error, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error for a mismatched acknowledgement: {error}"
+        );
+        assert_eq!(
+            owner_a.written(),
+            1,
+            "owner A must keep its progress after a rejected record"
+        );
+        assert_eq!(
+            owner_b.written(),
+            1,
+            "owner B must keep its progress after a rejected record"
+        );
+    }
+
+    #[test]
     fn test_try_row_count_rejects_span_overflow() {
         let mut attribution = WriteAttribution::new(usize::MAX, None);
         attribution.extend(WriteAttribution::new(1, None));
