@@ -98,11 +98,14 @@ impl WriteAttribution {
 
     /// Successful writes must acknowledge every input row, including duplicates, as
     /// Mito's `RegionWriteCtx::push_bulk` does. A partial count cannot identify owners.
+    ///
+    /// An untracked attribution has no owner to advance, so it accepts any
+    /// count and is not row-count validated.
     pub(crate) fn record(&self, affected_rows: usize) -> Result<()> {
-        let row_count = self.try_row_count()?;
         if !self.is_tracked() {
             return Ok(());
         }
+        let row_count = self.try_row_count()?;
         ensure!(
             affected_rows == row_count,
             UnexpectedSnafu {
@@ -120,23 +123,67 @@ impl WriteAttribution {
     }
 
     /// Returns an attribution covering `rows` rows and owned by the same
-    /// progress owner.
+    /// logical progress owner.
     ///
     /// Direct row writes have one owner even when a refreshed route splits
-    /// them, so the caller passes the rebuilt request's row count. The source
-    /// attribution is left unchanged; shared ownership cannot be repartitioned
-    /// without a row mask and is rejected.
+    /// them, so the caller passes the rebuilt request's row count. A tracked
+    /// attribution may use several spans as long as every one of them points
+    /// to the same `Arc<WriteProgress>`; the rebuilt attribution then carries
+    /// that owner once. An empty or wholly untracked attribution rebuilds as
+    /// untracked. Mixed tracked and untracked spans, and two different
+    /// owners, are rejected: neither case can identify which owner covers the
+    /// rebuilt rows without a row mask, so use [`Self::filter`] when the mask
+    /// is available.
+    ///
+    /// The source attribution is left unchanged. A tracked source whose spans
+    /// overflow `usize` is rejected, like every other acknowledgement entry
+    /// point; untracked sources are not row-count validated because no owner
+    /// consumes their counts.
     pub(crate) fn for_rows(&self, rows: usize) -> Result<Self> {
-        ensure!(
-            self.spans.len() <= 1,
-            UnexpectedSnafu {
-                err_msg: "Cannot repartition shared ownership without a row mask",
+        // Without an owner there is no progress to attribute and the source
+        // totals are never used, so empty and untracked attributions rebuild
+        // untracked without a row-count check.
+        if !self.is_tracked() {
+            return Ok(Self::new(rows, None));
+        }
+        // A tracked source must describe one owner. Checked arithmetic keeps
+        // an undefined total from reaching an acknowledgement path.
+        self.try_row_count()?;
+        let mut owner: Option<&Arc<WriteProgress>> = None;
+        let mut has_untracked = false;
+        for (_, progress) in &self.spans {
+            match progress {
+                Some(progress) => {
+                    ensure!(
+                        !has_untracked,
+                        UnexpectedSnafu {
+                            err_msg: "Cannot repartition mixed ownership without a row mask",
+                        }
+                    );
+                    match owner {
+                        Some(current) => {
+                            ensure!(
+                                Arc::ptr_eq(current, progress),
+                                UnexpectedSnafu {
+                                    err_msg: "Cannot repartition mixed ownership without a row mask",
+                                }
+                            );
+                        }
+                        None => owner = Some(progress),
+                    }
+                }
+                None => {
+                    ensure!(
+                        owner.is_none(),
+                        UnexpectedSnafu {
+                            err_msg: "Cannot repartition mixed ownership without a row mask",
+                        }
+                    );
+                    has_untracked = true;
+                }
             }
-        );
-        Ok(Self::new(
-            rows,
-            self.spans.first().and_then(|(_, p)| p.clone()),
-        ))
+        }
+        Ok(Self::new(rows, owner.cloned()))
     }
 }
 
@@ -200,12 +247,104 @@ mod tests {
 
     #[test]
     fn test_for_rows_keeps_untracked_attribution_untracked() {
-        let attribution = WriteAttribution::default();
-
-        let rebuilt = attribution.for_rows(3).unwrap();
-
+        let empty = WriteAttribution::default();
+        let rebuilt = empty.for_rows(3).unwrap();
         assert_eq!(rebuilt.row_count(), 3);
         assert!(!rebuilt.is_tracked());
+
+        // Untracked spans may be several; the rebuilt attribution is
+        // untracked and uses the rebuilt row count.
+        let mut untracked = WriteAttribution::new(2, None);
+        untracked.extend(WriteAttribution::new(3, None));
+        let rebuilt = untracked.for_rows(4).unwrap();
+        assert_eq!(rebuilt.row_count(), 4);
+        assert!(!rebuilt.is_tracked());
+
+        // Untracked sources are not row-count validated, so an overflowing
+        // span vector rebuilds untracked instead of failing.
+        let mut overflow = WriteAttribution::new(usize::MAX, None);
+        overflow.extend(WriteAttribution::new(1, None));
+        let rebuilt = overflow.for_rows(2).unwrap();
+        assert_eq!(rebuilt.row_count(), 2);
+        assert!(!rebuilt.is_tracked());
+    }
+
+    #[test]
+    fn test_for_rows_accepts_multiple_spans_with_one_owner() {
+        let owner = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&owner)));
+        attribution.extend(WriteAttribution::new(3, Some(Arc::clone(&owner))));
+
+        let rebuilt = attribution.for_rows(4).unwrap();
+
+        // Several source spans collapse into one span for their shared owner.
+        assert_eq!(rebuilt.row_count(), 4);
+        assert!(rebuilt.is_tracked());
+        assert_eq!(rebuilt.spans.len(), 1);
+        assert!(Arc::ptr_eq(rebuilt.spans[0].1.as_ref().unwrap(), &owner));
+        assert_eq!(attribution.row_count(), 5);
+        assert_eq!(attribution.spans.len(), 2);
+
+        rebuilt.record(4).unwrap();
+        assert_eq!(owner.written(), 4);
+    }
+
+    #[test]
+    fn test_for_rows_rejects_different_owners() {
+        let first = Arc::new(WriteProgress::default());
+        let second = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&first)));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&second))));
+
+        let error = attribution.for_rows(3).unwrap_err();
+
+        assert!(matches!(
+            error,
+            common_meta::error::Error::Unexpected { .. }
+        ));
+        assert_eq!(first.written(), 0);
+        assert_eq!(second.written(), 0);
+    }
+
+    #[test]
+    fn test_for_rows_rejects_mixed_tracked_and_untracked_spans() {
+        let owner = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&owner)));
+        attribution.extend(WriteAttribution::new(3, None));
+
+        assert!(attribution.for_rows(5).is_err());
+        assert_eq!(owner.written(), 0);
+
+        // An untracked span before the tracked one is rejected the same way.
+        let mut untracked_first = WriteAttribution::new(3, None);
+        untracked_first.extend(WriteAttribution::new(2, Some(Arc::clone(&owner))));
+        assert!(untracked_first.for_rows(5).is_err());
+        assert_eq!(owner.written(), 0);
+    }
+
+    #[test]
+    fn test_for_rows_rejects_overflowing_tracked_attribution() {
+        let owner = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&owner)));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&owner))));
+
+        assert!(attribution.for_rows(3).is_err());
+        assert_eq!(owner.written(), 0);
+    }
+
+    #[test]
+    fn test_untracked_record_accepts_any_row_count() {
+        // There is no owner to advance, so the count is never reconciled.
+        let untracked = WriteAttribution::new(5, None);
+        assert!(untracked.record(0).is_ok());
+        assert!(untracked.record(5).is_ok());
+        assert!(untracked.record(usize::MAX).is_ok());
+
+        // Untracked spans are not aggregated for progress, so an overflow
+        // does not reject the acknowledgement.
+        let mut overflow = WriteAttribution::new(usize::MAX, None);
+        overflow.extend(WriteAttribution::new(1, None));
+        assert!(overflow.record(0).is_ok());
     }
 
     #[test]
