@@ -26,8 +26,9 @@ use prometheus::Histogram;
 use tokio_util::sync::CancellationToken;
 
 use crate::write_dispatcher::{
-    RoutedWrite, WriteAttempt, WriteAttribution, WriteDispatcher, get_peer, write_region_id,
+    RoutedWrite, WriteAttempt, WriteAttribution, WriteDispatcher, get_peer,
 };
+use crate::write_request;
 
 /// A region payload and its original-input indices, in payload row order.
 /// Ownership stays local; it is never added to the schema or sent to storage.
@@ -78,7 +79,7 @@ impl WriteDispatcher {
         }
         let regions = match requests
             .iter()
-            .map(|write| write_region_id(&write.request))
+            .map(|write| write_request::write_region_id(&write.request))
             .collect::<common_meta::error::Result<Vec<_>>>()
         {
             Ok(regions) => regions,

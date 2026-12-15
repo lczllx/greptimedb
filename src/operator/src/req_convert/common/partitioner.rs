@@ -37,7 +37,7 @@ use store_api::storage::{RegionId, RegionNumber, TableId};
 use table::metadata::TableInfo;
 
 use crate::error::{self, Result, SplitDeleteSnafu, SplitInsertSnafu};
-use crate::write_request::{WriteAttribution, write_row_count};
+use crate::write_request::{self, WriteAttribution};
 
 /// Loads table routing rules and converts rows to region write requests.
 pub struct Partitioner<'a> {
@@ -117,7 +117,7 @@ impl TablePartitioner {
             .into_iter()
             .map(|request| {
                 let attribution = attribution
-                    .for_rows(write_row_count(&request))
+                    .for_rows(write_request::write_row_count(&request))
                     .map_err(BoxedError::new)
                     .context(error::ExternalSnafu)?;
                 Ok((request, attribution))
