@@ -122,6 +122,7 @@ use crate::req_convert::insert::{
 };
 use crate::statement::StatementExecutor;
 use crate::statement::ddl::is_retention_ttl;
+use crate::write_dispatcher::queue::{QueuePlanningInput, WriteCallOutcome};
 use crate::write_dispatcher::{WriteDispatcher, WriteDispatcherRef};
 
 pub struct Inserter {
@@ -145,6 +146,9 @@ pub struct Inserter {
     /// not finished yet. Bounds how much marker data in-flight notifications may
     /// keep alive, see [`MAX_PENDING_NOTIFICATION_TIMESTAMPS`].
     notification_pending_timestamps: Arc<AtomicU64>,
+    /// Whether this inserter serves a distributed Frontend. Standalone inserters
+    /// remain on the legacy path even when a queue runtime is installed.
+    distributed_writes: bool,
 }
 
 pub type InserterRef = Arc<Inserter>;
@@ -368,6 +372,7 @@ impl Inserter {
             pending_rows_batcher: None,
             conversion_memory_limiter: None,
             notification_pending_timestamps: Arc::new(AtomicU64::new(0)),
+            distributed_writes: false,
         }
     }
 
@@ -380,6 +385,12 @@ impl Inserter {
     /// Installs the shared dispatcher used by direct writes and batch flushes.
     pub fn with_write_dispatcher(mut self, dispatcher: WriteDispatcherRef) -> Self {
         self.write_dispatcher = dispatcher;
+        self
+    }
+
+    /// Marks this inserter as serving a distributed Frontend.
+    pub fn with_distributed_writes(mut self, distributed_writes: bool) -> Self {
+        self.distributed_writes = distributed_writes;
         self
     }
 
@@ -1392,6 +1403,7 @@ impl Inserter {
                     ctx,
                     flow_notification_task,
                     notifications,
+                    None,
                 )
                 .await,
             );
@@ -1495,8 +1507,15 @@ impl Inserter {
                 )
             })
             .collect();
-        self.execute_untracked_writes(requests, ctx, write_cost, permit, flow_notification_task)
-            .await
+        self.execute_untracked_writes(
+            requests,
+            ctx,
+            write_cost,
+            permit,
+            flow_notification_task,
+            None,
+        )
+        .await
     }
 
     pub async fn handle_table_insert(
@@ -1801,7 +1820,7 @@ impl Inserter {
 
         let InstantAndNormalInsertRequests {
             mut normal_requests,
-            instant_requests: _,
+            instant_requests,
             pending_keys,
         } = requests;
 
@@ -1817,6 +1836,16 @@ impl Inserter {
         .await;
         let notifications = flow_notification_task.row_notifications(&normal_requests.requests);
         pending_keys.apply(&mut normal_requests);
+        // Ordinary untracked distributed INSERTs without Flow subscribers may use
+        // the retry queue when its runtime seam is enabled. Instant-TTL rows and
+        // tracked writes stay on the legacy path.
+        let planning = (self.distributed_writes
+            && !ctx.confirmed_writes()
+            && self.write_dispatcher.queue_enabled()
+            && instant_requests.requests.is_empty()
+            && !flow_notification_task.has_subscribers()
+            && !flow_notification_task.has_unresolved_flows())
+        .then(|| QueuePlanningInput::new(table_infos.clone(), true));
 
         self.dispatch_normal_region_requests(
             normal_requests,
@@ -1824,6 +1853,7 @@ impl Inserter {
             ctx,
             flow_notification_task,
             notifications,
+            planning,
         )
         .await
     }
@@ -1889,20 +1919,29 @@ impl Inserter {
         write_cost: usize,
         permit: Option<PendingRowsPermit>,
         flow_notification_task: FlowNotificationTask,
+        planning: Option<QueuePlanningInput>,
     ) -> Result<Output> {
         let dispatcher = self.write_dispatcher.clone();
-        let writes = dispatcher.prepare_with(requests).await?;
+        let progress = ctx.write_progress().cloned();
+        let prepared = dispatcher
+            .prepare_write_call(requests, planning.as_ref(), progress.clone())
+            .await?;
         // Dropping the caller stops retries without abandoning in-flight writes.
         let cancellation = CancellationToken::new();
         let _guard = cancellation.clone().drop_guard();
-        let progress = ctx.write_progress().cloned();
         let node_manager = self.node_manager.clone();
         let notification_pending_timestamps = self.notification_pending_timestamps.clone();
         let result = common_runtime::spawn_global(async move {
             let _permit = permit;
-            let result = dispatcher
-                .execute_with_progress(writes, None, Some(&cancellation), progress)
+            let WriteCallOutcome {
+                result,
+                queue_handoff,
+            } = dispatcher
+                .execute_prepared_write_call(prepared, Some(&cancellation), progress)
                 .await;
+            // No queue Store exists in this stage: dropping the handoff releases
+            // every reserved candidate resource without claiming it was queued.
+            drop(queue_handoff);
             // A partly failed request still persists the entries it acknowledged.
             flow_notification_task
                 .notify_acknowledged(node_manager, notification_pending_timestamps);
@@ -1927,6 +1966,7 @@ impl Inserter {
         ctx: &QueryContextRef,
         flow_notification_task: FlowNotificationTask,
         notifications: crate::write_dispatcher::EntryNotifications,
+        planning: Option<QueuePlanningInput>,
     ) -> Result<Output> {
         let request_factory = RegionRequestFactory::new(RegionRequestHeader {
             tracing_context: TracingContext::from_current_span().to_w3c(),
@@ -1965,6 +2005,7 @@ impl Inserter {
             write_cost,
             None,
             flow_notification_task,
+            planning,
         )
         .await
     }
@@ -3756,6 +3797,8 @@ impl crate::write_dispatcher::EntryNotification for FlowEntryNotification {
 struct FlowNotificationTask {
     /// Distinct flownode peers per source table with a subscribed flow.
     flows: HashMap<TableId, Vec<Peer>>,
+    /// Whether at least one flow lookup failed and could not establish absence.
+    unresolved_flows: bool,
     sink: Arc<FlowAckSink>,
     context: Arc<HashMap<TableId, Arc<TableInfo>>>,
 }
@@ -3766,9 +3809,10 @@ impl FlowNotificationTask {
         table_infos: HashMap<TableId, Arc<TableInfo>>,
         table_ids: impl Iterator<Item = TableId>,
     ) -> Self {
-        let flows = resolve_flow_peers(cache, table_ids).await;
+        let (flows, unresolved_flows) = resolve_flow_peers(cache, table_ids).await;
         Self {
             flows,
+            unresolved_flows,
             sink: Arc::new(FlowAckSink::default()),
             context: Arc::new(table_infos),
         }
@@ -3782,6 +3826,11 @@ impl FlowNotificationTask {
     /// Whether this write group has any Flow subscriber at all.
     fn has_subscribers(&self) -> bool {
         !self.flows.is_empty()
+    }
+
+    /// Whether any Flow lookup failed, so absence of subscribers is unverified.
+    fn has_unresolved_flows(&self) -> bool {
+        self.unresolved_flows
     }
 
     /// One marker per row-insert entry, or no markers at all when this group has no
@@ -3920,16 +3969,18 @@ impl FlowNotificationTask {
 async fn resolve_flow_peers(
     cache: &TableFlownodeSetCacheRef,
     table_ids: impl Iterator<Item = TableId>,
-) -> HashMap<TableId, Vec<Peer>> {
+) -> (HashMap<TableId, Vec<Peer>>, bool) {
     let table_ids = table_ids.collect::<HashSet<_>>();
     let mut lookups = stream::iter(table_ids)
         .map(|table_id| async move { (table_id, cache.get(table_id).await) })
         .buffer_unordered(MAX_CONCURRENT_FLOW_LOOKUPS);
     let mut flows: HashMap<TableId, Vec<Peer>> = HashMap::new();
+    let mut unresolved_flows = false;
     while let Some((table_id, result)) = lookups.next().await {
         let peers = match result {
             Ok(peers) => peers.unwrap_or_default(),
             Err(err) => {
+                unresolved_flows = true;
                 report_notification_failure(|| {
                     format!("failed to look up the flows of table {table_id}: {err}")
                 });
@@ -3947,7 +3998,7 @@ async fn resolve_flow_peers(
             flows.insert(table_id, peers);
         }
     }
-    flows
+    (flows, unresolved_flows)
 }
 
 /// Sends one best-effort notification per peer.

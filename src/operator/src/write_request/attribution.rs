@@ -71,6 +71,13 @@ impl WriteAttribution {
         self.spans.iter().any(|(_, progress)| progress.is_some())
     }
 
+    /// Returns the retained allocation size of the span buffer.
+    pub(crate) fn retained_span_bytes(&self) -> usize {
+        self.spans
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(usize, Option<Arc<WriteProgress>>)>())
+    }
+
     /// Selects ownership using the exact mask applied to the Arrow payload.
     ///
     /// Returns an error if the row count does not match the mask length. If the

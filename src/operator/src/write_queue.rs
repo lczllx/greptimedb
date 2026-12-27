@@ -174,8 +174,8 @@
 
 mod admission;
 mod completion;
-mod ledger;
-mod record;
+pub(crate) mod ledger;
+pub(crate) mod record;
 mod settlement;
 mod state;
 
