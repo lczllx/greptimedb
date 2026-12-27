@@ -134,10 +134,9 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Write queue unavailable before any Region RPC was issued ({reason}); resubmit the whole write request"
+        "Write queue closed before any Region write RPC was issued for this insert batch. This batch may be resubmitted."
     ))]
     WriteQueueUnavailable {
-        reason: String,
         #[snafu(implicit)]
         location: Location,
     },

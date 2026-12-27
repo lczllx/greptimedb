@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
-use std::error::Error as StdError;
-use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,13 +25,11 @@ use api::v1::{
 use catalog::CatalogManagerRef;
 use catalog::information_schema::NoopInformationExtension;
 use catalog::kvbackend::KvBackendCatalogManagerBuilder;
-use common_error::ext::{BoxedError, ErrorExt, RetryHint, StackError, SubmissionDisposition};
-use common_error::status_code::StatusCode;
+use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_meta::cache::{LayeredCacheRegistry, LayeredCacheRegistryBuilder, TableRouteCacheRef};
-use common_meta::cache_invalidator::{CacheInvalidator, CacheInvalidatorRef, Context};
+use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::error::{Error, Result as MetaResult, UnexpectedSnafu};
 use common_meta::key::TableMetadataManager;
-use common_meta::key::table_route::TableRouteManager;
 use common_meta::kv_backend::KvBackendRef;
 use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_meta::node_manager::{
@@ -51,14 +46,12 @@ use partition::cache::PartitionInfoCacheRef;
 use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 use partition::manager::{PartitionRuleManager, PartitionRuleManagerRef};
 use session::write_progress::WriteProgress;
-use snafu::location;
 use store_api::storage::{RegionId, TableId};
 use table::metadata::{TableInfo, TableInfoBuilder, TableInfoRef, TableMetaBuilder};
 
 use super::*;
+use crate::req_convert::insert::RowToRegion;
 use crate::write_dispatcher::{EntryNotifications, WriteDispatcher, WriteRetryOptions};
-use crate::write_queue::ledger::RejectReason;
-use crate::write_queue::{FirstRoundOutcome, record::FirstRoundOutcome as RecordOutcome};
 
 const TABLE_1: TableId = 1;
 const TABLE_2: TableId = 2;
@@ -68,20 +61,16 @@ struct TableSpec {
     table_id: TableId,
     engine: &'static str,
     table_version: u64,
-    bump_route_version: bool,
     /// `(region_number, leader_peer_id)` pairs.
     regions: Vec<(u32, u32)>,
 }
 
 struct TestEnv {
-    backend: KvBackendRef,
     partition_manager: PartitionRuleManagerRef,
     catalog_manager: CatalogManagerRef,
     invalidator: CacheInvalidatorRef,
-    registry: Arc<LayeredCacheRegistry>,
     table_infos: AHashMap<TableId, TableInfoRef>,
     partition_versions: HashMap<RegionId, u64>,
-    route_versions: HashMap<TableId, u64>,
 }
 
 fn peer(id: u32) -> Peer {
@@ -107,6 +96,7 @@ fn table_info(spec: &TableSpec) -> TableInfo {
     let meta = TableMetaBuilder::empty()
         .schema(Arc::new(schema))
         .primary_key_indices(vec![0])
+        .partition_key_indices(vec![0])
         .column_ids(vec![1, 2, 3])
         .next_column_id(4)
         .engine(spec.engine)
@@ -128,8 +118,12 @@ fn region_routes(spec: &TableSpec) -> Vec<RegionRoute> {
         .map(|(index, (region_number, peer_id))| {
             let partition_expr = PartitionExpr::new(
                 Operand::Column(ROW_COLUMN.to_string()),
-                RestrictedOp::Lt,
-                Operand::Value(datatypes::value::Value::Int32((index as i32 + 1) * 10)),
+                if index == 0 {
+                    RestrictedOp::Lt
+                } else {
+                    RestrictedOp::GtEq
+                },
+                Operand::Value(datatypes::value::Value::Int32(10)),
             )
             .as_json_str()
             .unwrap();
@@ -179,21 +173,6 @@ fn create_caches(
     (partition_manager, catalog_manager, registry)
 }
 
-async fn update_table_leader(backend: &KvBackendRef, table_id: TableId, new_peer: Peer) {
-    let manager = TableRouteManager::new(backend.clone());
-    let storage = manager.table_route_storage();
-    let current = storage.get_with_raw_bytes(table_id).await.unwrap().unwrap();
-    let mut routes = current.region_routes().unwrap().clone();
-    for route in &mut routes {
-        route.leader_peer = Some(new_peer.clone());
-    }
-    let updated = current.update(routes).unwrap();
-    let (txn, _) = storage
-        .build_update_txn(table_id, &current, &updated)
-        .unwrap();
-    assert!(backend.txn(txn).await.unwrap().succeeded);
-}
-
 async fn create_env(specs: Vec<TableSpec>) -> TestEnv {
     let backend: KvBackendRef = Arc::new(MemoryKvBackend::new());
     let metadata_manager = TableMetadataManager::new(backend.clone());
@@ -209,21 +188,11 @@ async fn create_env(specs: Vec<TableSpec>) -> TestEnv {
             )
             .await
             .unwrap();
-        if spec.bump_route_version {
-            let leader = peer(spec.regions[0].1);
-            update_table_leader(&backend, spec.table_id, leader).await;
-        }
     }
 
     let (partition_manager, catalog_manager, registry) = create_caches(backend.clone());
     let mut partition_versions = HashMap::new();
-    let mut route_versions = HashMap::new();
     for spec in &specs {
-        let (_, route) = partition_manager
-            .find_physical_table_route_with_id(spec.table_id)
-            .await
-            .unwrap();
-        route_versions.insert(spec.table_id, route.version());
         let partition_info = partition_manager
             .find_physical_partition_info(spec.table_id)
             .await
@@ -234,22 +203,15 @@ async fn create_env(specs: Vec<TableSpec>) -> TestEnv {
     }
 
     TestEnv {
-        backend,
         partition_manager,
         catalog_manager,
         invalidator: registry.clone(),
-        registry,
         table_infos,
         partition_versions,
-        route_versions,
     }
 }
 
 impl TestEnv {
-    fn planning(&self) -> QueuePlanningInput {
-        QueuePlanningInput::new(self.table_infos.clone(), true)
-    }
-
     fn dispatcher(
         &self,
         handler: RecordingHandler,
@@ -311,26 +273,13 @@ impl TestEnv {
             body: Some(Body::Inserts(InsertRequests { requests })),
         }
     }
-
-    async fn refresh_route_cache(&self, table_id: TableId) {
-        self.registry
-            .invalidate(
-                &Context::default(),
-                &[common_meta::instruction::CacheIdent::TableId(table_id)],
-            )
-            .await
-            .unwrap();
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Reply {
     Applied,
     RetryablePartial,
-    TerminalPartial,
-    NotSubmittedNonRetryable,
     UnknownRetryable,
-    UnadmittableDuplicateSlot,
 }
 
 #[derive(Clone)]
@@ -411,51 +360,15 @@ impl FlownodeManager for QueueTestNodeManager {
         unreachable!("queue tests do not use flownodes")
     }
 }
-
-#[derive(Debug, Clone, Copy)]
-struct TestTransportError {
-    hint: RetryHint,
-    disposition: SubmissionDisposition,
-}
-
-fn external_error(hint: RetryHint, disposition: SubmissionDisposition) -> Error {
-    Error::External {
-        source: BoxedError::new(TestTransportError { hint, disposition }),
-        location: location!(),
-    }
-}
-
-impl fmt::Display for TestTransportError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "test transport error")
-    }
-}
-
-impl StdError for TestTransportError {}
-
-impl ErrorExt for TestTransportError {
-    fn status_code(&self) -> StatusCode {
-        StatusCode::RegionBusy
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn retry_hint(&self) -> RetryHint {
-        self.hint
-    }
-
-    fn submission_disposition(&self) -> SubmissionDisposition {
-        self.disposition
-    }
-}
-
-impl StackError for TestTransportError {
-    fn debug_fmt(&self, _: usize, _: &mut Vec<String>) {}
-
-    fn next(&self) -> Option<&dyn StackError> {
-        None
+fn retryable_error(region_id: u64) -> Error {
+    Error::RetryLater {
+        source: BoxedError::new(
+            UnexpectedSnafu {
+                err_msg: format!("failed region {region_id}"),
+            }
+            .build(),
+        ),
+        clean_poisons: false,
     }
 }
 
@@ -484,66 +397,21 @@ impl MockDatanodeHandler for RecordingHandler {
                     .unwrap_or(&Reply::Applied)
             })
             .collect::<Vec<_>>();
-        if let Some(reply) = replies.iter().find(|reply| {
-            matches!(
-                reply,
-                Reply::NotSubmittedNonRetryable | Reply::UnknownRetryable
-            )
-        }) {
-            assert_eq!(
-                replies.len(),
-                1,
-                "whole-RPC reply requires a single-entry batch"
-            );
-            return Err(match reply {
-                Reply::NotSubmittedNonRetryable => {
-                    external_error(RetryHint::NonRetryable, SubmissionDisposition::NotSubmitted)
-                }
-                Reply::UnknownRetryable => external_error(
-                    RetryHint::Retryable,
-                    SubmissionDisposition::PotentiallySubmitted,
-                ),
-                _ => unreachable!(),
-            });
+        if let [Reply::UnknownRetryable] = replies.as_slice() {
+            return Err(retryable_error(inserts.requests[0].region_id));
         }
-
         let mut failures = Vec::new();
         let mut affected_rows = 0usize;
         for (slot, (insert, reply)) in inserts.requests.iter().zip(replies).enumerate() {
-            let rows = insert.rows.as_ref().map_or(0, |rows| rows.rows.len());
             match reply {
-                Reply::Applied => affected_rows += rows,
-                Reply::RetryablePartial => failures.push((
-                    slot,
-                    external_error(
-                        RetryHint::Retryable,
-                        SubmissionDisposition::PotentiallySubmitted,
-                    ),
-                )),
-                Reply::TerminalPartial => failures.push((
-                    slot,
-                    UnexpectedSnafu {
-                        err_msg: "terminal entry failure",
-                    }
-                    .build(),
-                )),
-                Reply::UnadmittableDuplicateSlot => {
-                    failures.push((
-                        slot,
-                        external_error(
-                            RetryHint::Retryable,
-                            SubmissionDisposition::PotentiallySubmitted,
-                        ),
-                    ));
-                    failures.push((
-                        slot,
-                        external_error(
-                            RetryHint::Retryable,
-                            SubmissionDisposition::PotentiallySubmitted,
-                        ),
-                    ));
+                Reply::Applied => {
+                    affected_rows += insert.rows.as_ref().map_or(0, |rows| rows.rows.len())
                 }
-                Reply::NotSubmittedNonRetryable | Reply::UnknownRetryable => unreachable!(),
+                Reply::RetryablePartial => {
+                    assert!(inserts.requests.len() > 1);
+                    failures.push((slot, retryable_error(insert.region_id)));
+                }
+                Reply::UnknownRetryable => panic!("expected a single-entry RPC"),
             }
         }
         if failures.is_empty() {
@@ -573,16 +441,273 @@ impl MockDatanodeHandler for RecordingHandler {
     }
 }
 
-fn make_runtime(
-    max_bytes: u64,
-    max_records: u64,
-    retry_budget: Duration,
-) -> Arc<WriteQueueRuntime> {
-    Arc::new(WriteQueueRuntime::new(max_bytes, max_records, retry_budget))
-}
-
 fn prepare_requests(request: RegionRequest) -> Vec<(RegionRequest, EntryNotifications)> {
     vec![(request, Vec::new())]
+}
+
+async fn two_regions(second_peer: u32) -> TestEnv {
+    create_env(vec![TableSpec {
+        table_id: TABLE_1,
+        engine: MITO2_ENGINE,
+        table_version: 5,
+        regions: vec![(1, 1), (2, second_peer)],
+    }])
+    .await
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn test_retained_map_allocations() {
+    // Allocation sizes emitted by rustc 1.100.1 (-O --emit=llvm-ir) for
+    // HashMap::with_capacity(1), excluding separately allocated strings.
+    let mut sequences = HashMap::<u64, u64>::new();
+    sequences.insert(1, 2);
+    assert!(estimate_map_storage(&sequences).unwrap() >= 84);
+
+    let env = two_regions(1).await;
+    let dispatcher = env.dispatcher(
+        RecordingHandler::new(vec![]),
+        &Arc::new(WriteQueueRuntime::new(u64::MAX)),
+        0,
+    );
+    let prepared = dispatcher
+        .prepare_first_round(vec![env.request(&[(TABLE_1, 1, 1)])], None)
+        .await
+        .unwrap();
+    let attempt = &prepared.attempts()[0];
+    let extensions = &attempt
+        .request()
+        .header
+        .as_ref()
+        .unwrap()
+        .query_context
+        .as_ref()
+        .unwrap()
+        .extensions;
+    assert_eq!(extensions[api::region::ACCEPT_PARTIAL_RESULT], "true");
+    let mut plain = attempt.request().clone();
+    plain.header = None;
+    assert!(
+        estimate_request_exclusive_bytes(attempt.request(), 0).unwrap()
+            >= estimate_request_exclusive_bytes(&plain, 0).unwrap() + 212 + 25
+    );
+
+    let info = &env.table_infos[&TABLE_1];
+    let mut plan = build_plan_meta(info, 1).unwrap();
+    let policy = build_replay_policy(info);
+    let bytes = |plan: &PlanMeta| {
+        estimate_record_bytes(attempt.peer(), attempt.attribution(), plan, &policy, 0).unwrap()
+    };
+    let before = bytes(&plan);
+    let metadata = plan.columns[0].schema.mut_metadata();
+    assert!(metadata.is_empty());
+    metadata.insert("key".into(), "value".into());
+    assert!(bytes(&plan) >= before + 212 + 8);
+}
+
+#[tokio::test]
+async fn test_per_record_limit_precedes_owner_selection() {
+    let env = two_regions(1).await;
+    let handler = RecordingHandler::new(vec![(RegionId::new(TABLE_1, 1), Reply::UnknownRetryable)]);
+    let small = env.request(&[(TABLE_1, 1, 1)]);
+    let snapshot = eligible_snapshot(
+        &env.partition_manager,
+        &prepare_requests(small.clone()),
+        &env.table_infos,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let dispatcher = env.dispatcher(
+        handler.clone(),
+        &Arc::new(WriteQueueRuntime::new(u64::MAX)),
+        0,
+    );
+    let prepared = dispatcher
+        .prepare_first_round(vec![small], None)
+        .await
+        .unwrap();
+    let limit =
+        estimate_retained_bytes(&prepared.attempts()[0], &snapshot.tables[&TABLE_1], None).unwrap();
+    let dispatcher = env.dispatcher(handler.clone(), &Arc::new(WriteQueueRuntime::new(limit)), 2);
+
+    // Each record fits exactly. Requiring their sum to fit would reject this call.
+    let pair = env.request(&[(TABLE_1, 2, 1), (TABLE_1, 1, 1)]);
+    let prepared = dispatcher
+        .prepare_write_call(prepare_requests(pair), Some(&env.table_infos), None)
+        .await
+        .unwrap();
+    assert!(matches!(prepared, PreparedWriteCall::Queue(_)));
+
+    // Only one record is too large. Legacy must see both in original order
+    // with the original envelope, even though capture preparation sorted them.
+    let mixed = env.request(&[(TABLE_1, 2, 10), (TABLE_1, 1, 1)]);
+    let prepared = dispatcher
+        .prepare_write_call(
+            prepare_requests(mixed.clone()),
+            Some(&env.table_infos),
+            None,
+        )
+        .await
+        .unwrap();
+    let PreparedWriteCall::Legacy { writes } = prepared else {
+        panic!("oversized sibling must exclude the whole batch")
+    };
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].1, mixed);
+
+    let opaque = Arc::new(WriteProgress::with_reservation(1, Arc::new(())));
+    let unlimited = env.dispatcher(
+        handler.clone(),
+        &Arc::new(WriteQueueRuntime::new(u64::MAX)),
+        0,
+    );
+    let prepared = unlimited
+        .prepare_write_call(
+            prepare_requests(env.request(&[(TABLE_1, 1, 1)])),
+            Some(&env.table_infos),
+            Some(opaque),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(prepared, PreparedWriteCall::Legacy { .. }));
+
+    let large = env.request(&[(TABLE_1, 1, 10)]);
+    let prepared = dispatcher
+        .prepare_write_call(
+            prepare_requests(large.clone()),
+            Some(&env.table_infos),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(prepared, PreparedWriteCall::Legacy { .. }));
+    assert_eq!(handler.call_count(), 0);
+    dispatcher
+        .execute_prepared_write_call(prepared, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(handler.call_count(), 3);
+    assert!(
+        handler
+            .calls()
+            .iter()
+            .all(|(_, request)| request.body == large.body)
+    );
+}
+
+#[tokio::test]
+async fn test_close_during_preparation_releases_progress_before_dispatch() {
+    let env = two_regions(1).await;
+    let handler = RecordingHandler::new(vec![]);
+    let runtime = Arc::new(WriteQueueRuntime {
+        preparation_barrier: Some(tokio::sync::Barrier::new(2)),
+        ..WriteQueueRuntime::new(1 << 20)
+    });
+    let dispatcher = env.dispatcher(handler.clone(), &runtime, 2);
+    let progress = Arc::new(WriteProgress::default());
+    let prepare = dispatcher.prepare_write_call(
+        prepare_requests(env.request(&[(TABLE_1, 1, 1)])),
+        Some(&env.table_infos),
+        Some(progress.clone()),
+    );
+    let (result, ()) = tokio::join!(prepare, async {
+        let barrier = runtime.preparation_barrier.as_ref().unwrap();
+        barrier.wait().await;
+        assert!(Arc::strong_count(&progress) > 1);
+        runtime.close();
+        barrier.wait().await;
+    });
+    assert!(matches!(
+        result,
+        Err(error::Error::WriteQueueUnavailable { .. })
+    ));
+    assert_eq!(handler.call_count(), 0);
+    assert_eq!(Arc::strong_count(&progress), 1);
+}
+
+#[tokio::test]
+async fn test_routed_ordinals_and_first_error_are_independent_of_peer_grouping() {
+    use api::v1::helper::tag_column_schema;
+    use api::v1::{RowInsertRequest, RowInsertRequests};
+
+    for second_peer in [1, 2] {
+        let env = two_regions(second_peer).await;
+        let table = &env.table_infos[&TABLE_1];
+        let converter = RowToRegion::new(
+            AHashMap::from_iter([(table.name.clone(), table.clone())]),
+            Default::default(),
+            &env.partition_manager,
+        );
+        let handler = RecordingHandler::new(vec![
+            (RegionId::new(TABLE_1, 1), Reply::RetryablePartial),
+            (RegionId::new(TABLE_1, 2), Reply::RetryablePartial),
+        ]);
+        let dispatcher = env.dispatcher(handler, &Arc::new(WriteQueueRuntime::new(1 << 20)), 2);
+        for _ in 0..2 {
+            // Start with the higher Region, then split a row group over both.
+            let inserts = [vec![20], vec![21, 1], vec![3]]
+                .into_iter()
+                .map(|values| RowInsertRequest {
+                    table_name: table.name.clone(),
+                    rows: Some(Rows {
+                        schema: vec![tag_column_schema(ROW_COLUMN, ColumnDataType::Int32)],
+                        rows: values
+                            .into_iter()
+                            .map(|value| Row {
+                                values: vec![Value {
+                                    value_data: Some(ValueData::I32Value(value)),
+                                }],
+                            })
+                            .collect(),
+                    }),
+                })
+                .collect();
+            let routed = converter
+                .convert(RowInsertRequests { inserts }, false)
+                .await
+                .unwrap();
+            let request = RegionRequest {
+                header: None,
+                body: Some(Body::Inserts(routed.normal_requests)),
+            };
+            let PreparedWriteCall::Queue(prepared) = dispatcher
+                .prepare_write_call(prepare_requests(request), Some(&env.table_infos), None)
+                .await
+                .unwrap()
+            else {
+                panic!("routed call must select queue");
+            };
+            let captured = dispatcher.execute_first_round(prepared).await;
+            let entries = captured.report.entries();
+            assert_eq!(entries.len(), 4);
+            for (i, (region, value)) in [(1, 1), (1, 3), (2, 20), (2, 21)].into_iter().enumerate() {
+                let entry = &entries[i];
+                assert_eq!(entry.ordinal(), i as u32);
+                assert_eq!(entry.region_id(), RegionId::new(TABLE_1, region));
+                assert_eq!(
+                    entry.peer_batch_slot(),
+                    if second_peer == 1 {
+                        i as u32
+                    } else {
+                        (i % 2) as u32
+                    }
+                );
+                let Some(Body::Inserts(inserts)) = &entry.request().unwrap().body else {
+                    panic!("expected retained insert")
+                };
+                let rows = inserts.requests[0].rows.as_ref().unwrap();
+                assert_eq!(
+                    rows.rows[0].values[0].value_data,
+                    Some(ValueData::I32Value(value))
+                );
+            }
+            assert!(Arc::ptr_eq(
+                &captured.result.unwrap_err(),
+                entries[0].error().unwrap()
+            ));
+        }
+    }
 }
 
 #[tokio::test]
@@ -592,26 +717,27 @@ async fn test_mixed_eligibility_selects_legacy_owner_for_whole_call() {
             table_id: TABLE_1,
             engine: MITO2_ENGINE,
             table_version: 5,
-            bump_route_version: false,
             regions: vec![(1, 1)],
         },
         TableSpec {
             table_id: TABLE_2,
             engine: "unsupported_engine",
             table_version: 5,
-            bump_route_version: false,
             regions: vec![(1, 2)],
         },
     ])
     .await;
     let handler = RecordingHandler::new(vec![]);
-    let runtime = make_runtime(1 << 20, 16, Duration::from_secs(30));
+    let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
     let dispatcher = env.dispatcher(handler.clone(), &runtime, 2);
-    let planning = env.planning();
 
     let eligible_only = env.request(&[(TABLE_1, 1, 1)]);
     let prepared = dispatcher
-        .prepare_write_call(prepare_requests(eligible_only), Some(&planning), None)
+        .prepare_write_call(
+            prepare_requests(eligible_only),
+            Some(&env.table_infos),
+            None,
+        )
         .await
         .unwrap();
     assert!(matches!(prepared, PreparedWriteCall::Queue(_)));
@@ -619,7 +745,7 @@ async fn test_mixed_eligibility_selects_legacy_owner_for_whole_call() {
 
     let mixed = env.request(&[(TABLE_1, 1, 1), (TABLE_2, 1, 1)]);
     let prepared = dispatcher
-        .prepare_write_call(prepare_requests(mixed), Some(&planning), None)
+        .prepare_write_call(prepare_requests(mixed), Some(&env.table_infos), None)
         .await
         .unwrap();
     assert!(matches!(prepared, PreparedWriteCall::Legacy { .. }));
@@ -632,18 +758,20 @@ async fn test_preflight_and_metadata_binding_precede_first_rpc() {
         table_id: TABLE_1,
         engine: MITO2_ENGINE,
         table_version: 5,
-        bump_route_version: false,
         regions: vec![(1, 1), (2, 1)],
     }])
     .await;
     let handler = RecordingHandler::new(vec![]);
-    let runtime = make_runtime(1 << 20, 16, Duration::from_secs(30));
+    let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
     let dispatcher = env.dispatcher(handler.clone(), &runtime, 2);
-    let planning = env.planning();
     let request = env.request(&[(TABLE_1, 1, 1), (TABLE_1, 2, 1)]);
 
     let prepared = dispatcher
-        .prepare_write_call(prepare_requests(request.clone()), Some(&planning), None)
+        .prepare_write_call(
+            prepare_requests(request.clone()),
+            Some(&env.table_infos),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -654,7 +782,7 @@ async fn test_preflight_and_metadata_binding_precede_first_rpc() {
     let PreparedWriteCall::Queue(call) = prepared else {
         panic!("eligible call must select queue ownership");
     };
-    let attempts = call.prepared.attempts();
+    let attempts = call.attempts();
     assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0].ordinal(), 0);
     assert_eq!(attempts[1].ordinal(), 1);
@@ -664,31 +792,7 @@ async fn test_preflight_and_metadata_binding_precede_first_rpc() {
     assert_eq!(attempts[1].peer_batch_slot(), 1);
     assert_eq!(attempts[0].peer(), &peer(1));
     assert_eq!(attempts[1].peer(), &peer(1));
-    assert_eq!(call.metadata.len(), 2);
-    for (index, metadata) in call.metadata.iter().enumerate() {
-        let metadata = metadata.as_ref().unwrap();
-        assert_eq!(metadata.ordinal as usize, index);
-        assert_eq!(metadata.region_id, RegionId::new(TABLE_1, index as u32 + 1));
-        assert_eq!(metadata.peer, peer(1));
-        assert_eq!(metadata.peer_batch_slot, index as u32);
-        assert_eq!(metadata.plan_meta.table.table_id, TABLE_1);
-        assert_eq!(
-            metadata.plan_meta.route_version,
-            env.route_versions[&TABLE_1]
-        );
-        assert_eq!(metadata.replay_policy.engine, MITO2_ENGINE);
-        assert_eq!(metadata.retry_budget, Duration::from_secs(30));
-        assert!(matches!(
-            metadata.charge,
-            RecordCharge::Estimated {
-                exclusive_bytes,
-                record_bytes,
-                ..
-            } if exclusive_bytes > 0 && record_bytes > 0
-        ));
-    }
-
-    let empty_planning = QueuePlanningInput::new(AHashMap::default(), true);
+    let empty_planning = AHashMap::default();
     let missing = match dispatcher
         .prepare_write_call(
             prepare_requests(request.clone()),
@@ -710,13 +814,12 @@ async fn test_preflight_and_metadata_binding_precede_first_rpc() {
     let outcome = dispatcher
         .execute_prepared_write_call(prepared, None, None)
         .await;
-    assert!(outcome.result.is_ok());
+    assert!(outcome.is_ok());
     assert_eq!(
         handler.call_count(),
         1,
         "one peer batch is sent exactly once"
     );
-    assert!(outcome.queue_handoff.unwrap().candidates.is_empty());
 }
 
 #[tokio::test]
@@ -726,20 +829,18 @@ async fn test_queue_owned_call_captures_first_round_without_inline_retry() {
             table_id: TABLE_1,
             engine: MITO2_ENGINE,
             table_version: 5,
-            bump_route_version: false,
             regions: vec![(1, 1)],
         }])
         .await;
         let region = RegionId::new(TABLE_1, 1);
-        let handler = RecordingHandler::new(vec![(region, Reply::RetryablePartial)]);
-        let runtime = make_runtime(1 << 20, 16, Duration::from_secs(30));
+        let handler = RecordingHandler::new(vec![(region, Reply::UnknownRetryable)]);
+        let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
         let dispatcher = env.dispatcher(handler.clone(), &runtime, max_retries);
-        let planning = env.planning();
 
         let prepared = dispatcher
             .prepare_write_call(
                 prepare_requests(env.request(&[(TABLE_1, 1, 1)])),
-                Some(&planning),
+                Some(&env.table_infos),
                 None,
             )
             .await
@@ -750,24 +851,12 @@ async fn test_queue_owned_call_captures_first_round_without_inline_retry() {
         let outcome = dispatcher
             .execute_prepared_write_call(prepared, None, None)
             .await;
-        assert!(outcome.result.is_err());
+        assert!(outcome.is_err());
         assert_eq!(
             handler.call_count(),
             1,
             "queue ownership must not run inline retries (max_retries={max_retries})"
         );
-        let handoff = outcome.queue_handoff.unwrap();
-        assert_eq!(handoff.candidates.len(), 1);
-        assert_eq!(
-            handoff.candidates[0].disposition,
-            FirstRoundOutcome::RetryableFailure
-        );
-        let record = handoff.candidates[0].record();
-        assert_eq!(
-            record.first_round_outcome(),
-            RecordOutcome::RetryableFailure
-        );
-        assert_eq!(record.retry_hint(), RetryHint::Retryable);
     }
 }
 
@@ -777,20 +866,18 @@ async fn test_owner_remains_immutable_and_closed_queue_refuses_before_rpc() {
         table_id: TABLE_1,
         engine: MITO2_ENGINE,
         table_version: 5,
-        bump_route_version: false,
         regions: vec![(1, 1)],
     }])
     .await;
     let region = RegionId::new(TABLE_1, 1);
-    let handler = RecordingHandler::new(vec![(region, Reply::RetryablePartial)]);
-    let runtime = make_runtime(1 << 20, 16, Duration::from_secs(30));
+    let handler = RecordingHandler::new(vec![(region, Reply::UnknownRetryable)]);
+    let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
     let dispatcher = env.dispatcher(handler.clone(), &runtime, 2);
-    let planning = env.planning();
 
     let prepared = dispatcher
         .prepare_write_call(
             prepare_requests(env.request(&[(TABLE_1, 1, 1)])),
-            Some(&planning),
+            Some(&env.table_infos),
             None,
         )
         .await
@@ -800,18 +887,17 @@ async fn test_owner_remains_immutable_and_closed_queue_refuses_before_rpc() {
     let outcome = dispatcher
         .execute_prepared_write_call(prepared, None, None)
         .await;
-    assert!(outcome.result.is_err());
+    assert!(outcome.is_err());
     assert_eq!(
         handler.call_count(),
         1,
         "selected owner cannot change to inline retry"
     );
-    assert_eq!(outcome.queue_handoff.unwrap().candidates.len(), 1);
 
     let error = match dispatcher
         .prepare_write_call(
             prepare_requests(env.request(&[(TABLE_1, 1, 1)])),
-            Some(&planning),
+            Some(&env.table_infos),
             None,
         )
         .await
@@ -824,292 +910,13 @@ async fn test_owner_remains_immutable_and_closed_queue_refuses_before_rpc() {
         crate::error::Error::WriteQueueUnavailable { .. }
     ));
     assert_eq!(error.retry_hint(), RetryHint::Retryable);
-    assert!(
-        error
-            .to_string()
-            .contains("resubmit the whole write request")
+    assert_eq!(
+        error.to_string(),
+        "Write queue closed before any Region write RPC was issued for this insert batch. This batch may be resubmitted."
     );
     assert_eq!(
         handler.call_count(),
         1,
         "closed queue must fail before any Region RPC"
     );
-}
-
-#[tokio::test]
-async fn test_rejected_candidate_does_not_retry_or_block_independent_candidates() {
-    let env = create_env(vec![TableSpec {
-        table_id: TABLE_1,
-        engine: MITO2_ENGINE,
-        table_version: 5,
-        bump_route_version: false,
-        regions: vec![(1, 1), (2, 1), (3, 1)],
-    }])
-    .await;
-    let region_1 = RegionId::new(TABLE_1, 1);
-    let region_2 = RegionId::new(TABLE_1, 2);
-    let region_3 = RegionId::new(TABLE_1, 3);
-    let handler = RecordingHandler::new(vec![
-        (region_1, Reply::Applied),
-        (region_2, Reply::RetryablePartial),
-        (region_3, Reply::RetryablePartial),
-    ]);
-    let runtime = make_runtime(1 << 20, 1, Duration::from_secs(30));
-    let dispatcher = env.dispatcher(handler.clone(), &runtime, 3);
-    let planning = env.planning();
-    let progress = Arc::new(WriteProgress::default());
-
-    let prepared = dispatcher
-        .prepare_write_call(
-            prepare_requests(env.request(&[(TABLE_1, 1, 2), (TABLE_1, 2, 1), (TABLE_1, 3, 1)])),
-            Some(&planning),
-            Some(progress.clone()),
-        )
-        .await
-        .unwrap();
-    let PreparedWriteCall::Queue(call) = prepared else {
-        panic!("eligible call must select queue ownership");
-    };
-    assert_eq!(handler.call_count(), 0);
-    assert!(
-        runtime.retained_bytes() > 0,
-        "shared progress is reserved before execute"
-    );
-
-    let outcome = dispatcher
-        .execute_prepared_write_call(PreparedWriteCall::Queue(call), None, Some(progress.clone()))
-        .await;
-    assert!(outcome.result.is_err());
-    assert_eq!(
-        handler.call_count(),
-        1,
-        "one peer batch once, no inline retry"
-    );
-    assert_eq!(progress.written(), 2, "applied rows counted exactly once");
-    assert_eq!(
-        Arc::strong_count(&progress),
-        2,
-        "candidate retains shared progress"
-    );
-
-    let mut handoff = outcome.queue_handoff.unwrap();
-    assert_eq!(handoff.candidates.len(), 1);
-    let candidate = &handoff.candidates[0];
-    assert_eq!(candidate.ordinal, 1);
-    assert_eq!(candidate.region_id, region_2);
-    assert_eq!(candidate.disposition, FirstRoundOutcome::RetryableFailure);
-    let record = candidate.record();
-    assert_eq!(record.first_round_ordinal(), 1);
-    assert_eq!(record.region_id(), region_2);
-    assert_eq!(record.attribution().row_count(), 1);
-    assert_eq!(record.shared_charges().len(), 1);
-    assert!(runtime.retained_bytes() > 0);
-
-    assert_eq!(handoff.rejections.len(), 1);
-    let rejection = &handoff.rejections[0];
-    assert_eq!(rejection.ordinal, 2);
-    assert_eq!(rejection.region_id, region_3);
-    assert_eq!(rejection.disposition, FirstRoundOutcome::RetryableFailure);
-    assert!(matches!(
-        rejection.reason,
-        CandidateRejectionReason::Budget(RejectReason::FullRecords)
-    ));
-
-    drop(handoff.candidates.pop());
-    drop(handoff);
-    assert_eq!(runtime.retained_bytes(), 0);
-    assert_eq!(runtime.retained_records(), 0);
-    assert_eq!(Arc::strong_count(&progress), 1);
-}
-
-#[tokio::test]
-async fn test_candidate_uses_original_ordinal_metadata_and_typed_evidence() {
-    let env = create_env(vec![
-        TableSpec {
-            table_id: TABLE_1,
-            engine: MITO2_ENGINE,
-            table_version: 5,
-            bump_route_version: false,
-            regions: vec![(1, 1)],
-        },
-        TableSpec {
-            table_id: TABLE_2,
-            engine: MITO_ENGINE,
-            table_version: 7,
-            bump_route_version: true,
-            regions: vec![(1, 1)],
-        },
-    ])
-    .await;
-    let region_1 = RegionId::new(TABLE_1, 1);
-    let region_2 = RegionId::new(TABLE_2, 1);
-    let handler = RecordingHandler::new(vec![
-        (region_1, Reply::Applied),
-        (region_2, Reply::RetryablePartial),
-    ]);
-    let runtime = make_runtime(1 << 20, 16, Duration::from_secs(45));
-    let dispatcher = env.dispatcher(handler.clone(), &runtime, 2);
-    let mut planning = env.planning();
-    let expected_request = env.request(&[(TABLE_1, 1, 1), (TABLE_2, 1, 1)]);
-    let progress = Arc::new(WriteProgress::default());
-
-    let prepared = dispatcher
-        .prepare_write_call(
-            prepare_requests(expected_request.clone()),
-            Some(&planning),
-            Some(progress.clone()),
-        )
-        .await
-        .unwrap();
-    let PreparedWriteCall::Queue(call) = prepared else {
-        panic!("eligible call must select queue ownership");
-    };
-    let attempts = call.prepared.attempts();
-    assert_eq!(attempts.len(), 2);
-    assert_eq!(attempts[0].region_id(), region_1);
-    assert_eq!(attempts[1].region_id(), region_2);
-    assert_eq!(attempts[0].peer_batch_slot(), 0);
-    assert_eq!(attempts[1].peer_batch_slot(), 1);
-
-    // Replace planning metadata and mutate the routed leader after preparation.
-    for spec in [(TABLE_1, 99, 6), (TABLE_2, 99, 8)] {
-        let mut updated = (*planning.tables[&spec.0]).clone();
-        updated.ident.version = spec.2;
-        planning.tables.insert(spec.0, Arc::new(updated));
-        update_table_leader(&env.backend, spec.0, peer(spec.1)).await;
-        env.refresh_route_cache(spec.0).await;
-    }
-
-    let calls_before = handler.call_count();
-    let outcome = dispatcher
-        .execute_prepared_write_call(PreparedWriteCall::Queue(call), None, Some(progress.clone()))
-        .await;
-    assert!(outcome.result.is_err());
-    assert_eq!(
-        handler.call_count(),
-        calls_before + 1,
-        "same original peer batch"
-    );
-    assert_eq!(handler.calls().last().unwrap().0, peer(1));
-    assert_eq!(progress.written(), 1, "applied row counted once");
-    let mut handoff = outcome.queue_handoff.unwrap();
-    assert_eq!(handoff.candidates.len(), 1);
-    let mut candidate = handoff.candidates.remove(0);
-    assert_eq!(candidate.ordinal, 1);
-    assert_eq!(candidate.region_id, region_2);
-    assert_eq!(candidate.disposition, FirstRoundOutcome::RetryableFailure);
-    {
-        let record = candidate.record();
-        assert_eq!(record.first_round_ordinal(), 1);
-        assert_eq!(record.peer_batch_slot(), 1);
-        assert_eq!(record.first_peer(), &peer(1));
-        assert_eq!(record.plan_meta().table.table_id, TABLE_2);
-        assert_eq!(record.plan_meta().table.version, 7);
-        assert_eq!(
-            record.plan_meta().route_version,
-            env.route_versions[&TABLE_2]
-        );
-        assert_eq!(
-            record.plan_meta().columns.len(),
-            3,
-            "original table schema is retained"
-        );
-        let ids = record
-            .plan_meta()
-            .columns
-            .iter()
-            .map(|column| column.column_id)
-            .collect::<Vec<_>>();
-        assert_eq!(ids, vec![1, 2, 3]);
-        assert_eq!(record.replay_policy().engine, MITO_ENGINE);
-        assert_eq!(record.retry_budget(), Duration::from_secs(45));
-        assert_eq!(
-            record.first_round_outcome(),
-            RecordOutcome::RetryableFailure
-        );
-        assert_eq!(record.retry_hint(), RetryHint::Retryable);
-        assert_eq!(record.attribution().row_count(), 1);
-    }
-    let charge = runtime.budget.reserve(0).unwrap();
-    let retained = candidate.record.retain_request(charge).unwrap();
-    let Some(Body::Inserts(inserts)) = &retained.request().body else {
-        panic!("retained request must be an insert");
-    };
-    let Some(Body::Inserts(expected)) = &expected_request.body else {
-        panic!("expected request must be an insert");
-    };
-    assert_eq!(inserts.requests[0], expected.requests[1]);
-    drop(retained);
-    drop(handoff);
-    drop(candidate);
-    assert_eq!(runtime.retained_bytes(), 0);
-    assert_eq!(runtime.retained_records(), 0);
-    assert_eq!(Arc::strong_count(&progress), 1);
-
-    // Typed transport evidence and non-candidate dispositions.
-    let env = create_env(vec![TableSpec {
-        table_id: TABLE_1,
-        engine: MITO2_ENGINE,
-        table_version: 5,
-        bump_route_version: false,
-        regions: vec![(1, 2), (2, 3), (3, 4), (4, 5)],
-    }])
-    .await;
-    let regions = (1..=4)
-        .map(|region| RegionId::new(TABLE_1, region))
-        .collect::<Vec<_>>();
-    let handler = RecordingHandler::new(vec![
-        (regions[0], Reply::NotSubmittedNonRetryable),
-        (regions[1], Reply::UnknownRetryable),
-        (regions[2], Reply::TerminalPartial),
-        (regions[3], Reply::UnadmittableDuplicateSlot),
-    ]);
-    let runtime = make_runtime(1 << 20, 16, Duration::from_secs(30));
-    let dispatcher = env.dispatcher(handler.clone(), &runtime, 2);
-    let planning = env.planning();
-    let prepared = dispatcher
-        .prepare_write_call(
-            prepare_requests(env.request(&[
-                (TABLE_1, 1, 1),
-                (TABLE_1, 2, 1),
-                (TABLE_1, 3, 1),
-                (TABLE_1, 4, 1),
-            ])),
-            Some(&planning),
-            None,
-        )
-        .await
-        .unwrap();
-    let outcome = dispatcher
-        .execute_prepared_write_call(prepared, None, None)
-        .await;
-    assert!(outcome.result.is_err());
-    assert_eq!(handler.call_count(), 4, "each peer batch sent once");
-    let handoff = outcome.queue_handoff.unwrap();
-    assert!(handoff.rejections.is_empty());
-    assert_eq!(handoff.candidates.len(), 2);
-    assert_eq!(handoff.candidates[0].ordinal, 0);
-    assert_eq!(
-        handoff.candidates[0].disposition,
-        FirstRoundOutcome::NotSubmitted
-    );
-    let not_submitted = handoff.candidates[0].record();
-    assert_eq!(
-        not_submitted.first_round_outcome(),
-        RecordOutcome::NotSubmitted
-    );
-    assert_eq!(not_submitted.retry_hint(), RetryHint::NonRetryable);
-    assert_eq!(not_submitted.region_id(), regions[0]);
-    assert_eq!(handoff.candidates[1].ordinal, 1);
-    assert_eq!(
-        handoff.candidates[1].disposition,
-        FirstRoundOutcome::Unknown
-    );
-    let unknown = handoff.candidates[1].record();
-    assert_eq!(unknown.first_round_outcome(), RecordOutcome::Unknown);
-    assert_eq!(unknown.retry_hint(), RetryHint::Retryable);
-    assert_eq!(unknown.region_id(), regions[1]);
-    drop(handoff);
-    assert_eq!(runtime.retained_bytes(), 0);
-    assert_eq!(runtime.retained_records(), 0);
 }

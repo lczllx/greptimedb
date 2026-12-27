@@ -174,11 +174,15 @@
 
 mod admission;
 mod completion;
-pub(crate) mod ledger;
+mod ledger;
 pub(crate) mod record;
 mod settlement;
 mod state;
 
+pub(crate) use admission::{
+    COMPLETION_STATE_ALLOWANCE, RECORD_STATE_ALLOWANCE, REQUEST_HANDLE_ALLOWANCE,
+};
+pub(crate) use ledger::ChargeGuard;
 pub(crate) use record::FirstRoundOutcome;
 
 #[cfg(test)]

@@ -17,18 +17,15 @@
 //! Eligibility and planning metadata are fixed before the first Write RPC.
 //! An eligible call selects queue ownership exactly once and then executes only
 //! the PR2b first-round capture path. Ineligible calls use the existing legacy
-//! dispatcher unchanged. There is no queue store yet, so queue-owned calls hand
-//! back typed retry candidates to the caller's ownership boundary and never
-//! claim that a candidate was queued, persisted, or scheduled.
+//! dispatcher unchanged. Queue ownership returns the first-round result
+//! without attempting admission or retry.
 
 use std::collections::HashMap;
-
-use ahash::HashMap as AHashMap;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
+use ahash::HashMap as AHashMap;
 use api::v1::SemanticType;
 use api::v1::region::{
     InsertRequest as RegionInsertRequest, InsertRequests, RegionRequest, region_request::Body,
@@ -39,7 +36,6 @@ use api::v1::{
     value::ValueData,
 };
 use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
-use common_error::ext::RetryHint;
 use common_meta::error::Error as MetaError;
 use common_meta::error::Result as MetaResult;
 use common_meta::peer::Peer;
@@ -58,30 +54,33 @@ use store_api::mito_engine_options::APPEND_MODE_KEY;
 use store_api::storage::{RegionId, TableId};
 use table::metadata::{TableInfoRef, TableType};
 
-use super::capture::{FirstRoundEntry, FirstRoundOutcome as CaptureOutcome, PreparedFirstRound};
+use super::capture::{PreparedAttempt, PreparedFirstRound};
 use super::{EntryNotifications, WriteDispatcher};
 use crate::error::{self, RequestRegionSnafu, UnexpectedSnafu, WriteQueueUnavailableSnafu};
 use crate::write_dispatcher::WriteAttribution;
-use crate::write_queue::ledger::{MemoryBudget, RejectReason, ReservedComponents};
 use crate::write_queue::record::{
-    ColumnCompatibility, FirstRoundOutcome, FlowDecision, PlanMeta, Record, RecordCharge,
-    RecordInit, RecordInitError, ReplayPolicy, SharedCharge,
+    ColumnCompatibility, FlowDecision, PlanMeta, ReplayPolicy, SharedCharge,
+};
+use crate::write_queue::{
+    COMPLETION_STATE_ALLOWANCE, ChargeGuard, RECORD_STATE_ALLOWANCE, REQUEST_HANDLE_ALLOWANCE,
 };
 
 /// Internal, default-disabled write queue runtime state.
 pub(crate) struct WriteQueueRuntime {
-    budget: MemoryBudget,
-    retry_budget: Duration,
+    max_bytes: u64,
     open: AtomicBool,
+    #[cfg(test)]
+    preparation_barrier: Option<tokio::sync::Barrier>,
 }
 
 impl WriteQueueRuntime {
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn new(max_bytes: u64, max_records: u64, retry_budget: Duration) -> Self {
+    pub(crate) fn new(max_bytes: u64) -> Self {
         Self {
-            budget: MemoryBudget::new(max_bytes, max_records),
-            retry_budget,
+            max_bytes,
             open: AtomicBool::new(true),
+            #[cfg(test)]
+            preparation_barrier: None,
         }
     }
 
@@ -89,92 +88,6 @@ impl WriteQueueRuntime {
     pub(crate) fn close(&self) {
         self.open.store(false, Ordering::Release);
     }
-
-    fn is_open(&self) -> bool {
-        self.open.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retained_bytes(&self) -> u64 {
-        self.budget.retained_bytes()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retained_records(&self) -> u64 {
-        self.budget.retained_records()
-    }
-}
-
-/// A planning-time snapshot the caller observed for one write call.
-#[derive(Clone)]
-pub(crate) struct QueuePlanningInput {
-    tables: AHashMap<TableId, TableInfoRef>,
-    flow_absent: bool,
-}
-
-impl QueuePlanningInput {
-    pub(crate) fn new(tables: AHashMap<TableId, TableInfoRef>, flow_absent: bool) -> Self {
-        Self {
-            tables,
-            flow_absent,
-        }
-    }
-}
-
-/// Why a failed Region that produced a queue disposition did not become a
-/// candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CandidateRejectionReason {
-    MissingMetadata,
-    InconsistentMetadata,
-    MissingRequest,
-    SharedRequest,
-    InvalidRecord(RecordInitError),
-    Budget(RejectReason),
-}
-
-/// A rejected potential retry candidate.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug)]
-pub(crate) struct QueueCandidateRejection {
-    pub(crate) ordinal: u32,
-    pub(crate) region_id: RegionId,
-    pub(crate) disposition: FirstRoundOutcome,
-    pub(crate) reason: CandidateRejectionReason,
-}
-
-/// A validated retry candidate and its pre-store resource reservation.
-///
-/// This is a handoff boundary, not an admitted record: dropping it releases
-/// the retained request, shared charges and reservations. No queue store,
-/// FIFO insertion, persistence or background ownership exists at this stage.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct QueueRetryCandidate {
-    pub(crate) ordinal: u32,
-    pub(crate) region_id: RegionId,
-    pub(crate) disposition: FirstRoundOutcome,
-    record: Record,
-    _reservation: ReservedComponents,
-}
-
-impl QueueRetryCandidate {
-    #[cfg(test)]
-    pub(crate) fn record(&self) -> &Record {
-        &self.record
-    }
-}
-
-/// Queue-path outcomes after one first round.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct QueueCallHandoff {
-    pub(crate) candidates: Vec<QueueRetryCandidate>,
-    pub(crate) rejections: Vec<QueueCandidateRejection>,
-}
-
-/// Result and optional queue candidate handoff of one executed call.
-pub(crate) struct WriteCallOutcome {
-    pub(crate) result: MetaResult<api::region::RegionResponse>,
-    pub(crate) queue_handoff: Option<QueueCallHandoff>,
 }
 
 /// The immutable retry owner selected before the first Write RPC.
@@ -182,25 +95,7 @@ pub(crate) enum PreparedWriteCall {
     Legacy {
         writes: Vec<(PeerRef, RegionRequest, EntryNotifications)>,
     },
-    Queue(PreparedQueueCall),
-}
-
-/// An eligible queue-owned call with globally bound attempt metadata.
-pub(crate) struct PreparedQueueCall {
-    prepared: PreparedFirstRound,
-    metadata: Vec<Option<BoundAttemptMeta>>,
-    runtime: Arc<WriteQueueRuntime>,
-}
-
-struct BoundAttemptMeta {
-    ordinal: u32,
-    region_id: RegionId,
-    peer: Peer,
-    peer_batch_slot: u32,
-    plan_meta: PlanMeta,
-    replay_policy: ReplayPolicy,
-    retry_budget: Duration,
-    charge: RecordCharge,
+    Queue(PreparedFirstRound),
 }
 
 struct RegionExpectation {
@@ -220,25 +115,20 @@ struct QueueCallSnapshot {
 }
 
 impl WriteDispatcher {
-    /// Preflights eligibility and binds planning metadata before selecting the
-    /// immutable retry owner. A queue-owned result has not sent any write RPC.
+    /// Selects one retry owner for this insert batch before any Region write RPC.
     pub(crate) async fn prepare_write_call(
         &self,
         requests: Vec<(RegionRequest, EntryNotifications)>,
-        planning: Option<&QueuePlanningInput>,
+        planning: Option<&AHashMap<TableId, TableInfoRef>>,
         progress: Option<Arc<WriteProgress>>,
     ) -> error::Result<PreparedWriteCall> {
         let (Some(runtime), Some(planning)) = (self.queue.as_ref(), planning) else {
             return self.prepare_legacy_write_call(requests).await;
         };
-        if !planning.flow_absent
-            || requests.is_empty()
+        if requests.is_empty()
             || requests
                 .iter()
                 .any(|(_, notifications)| !notifications.is_empty())
-            || progress
-                .as_ref()
-                .is_some_and(|progress| progress.has_opaque_attachments())
         {
             return self.prepare_legacy_write_call(requests).await;
         }
@@ -249,24 +139,54 @@ impl WriteDispatcher {
             return self.prepare_legacy_write_call(requests).await;
         };
 
-        if !runtime.is_open() {
-            return WriteQueueUnavailableSnafu {
-                reason: "the write queue is closed".to_string(),
+        // Routing expands rows through a hash map. Sort within each envelope
+        // before capture assigns ordinals. Equal Region IDs keep input order.
+        // Keep the original slots and headers for a possible legacy dispatch.
+        let mut requests = requests;
+        let mut slots = Vec::with_capacity(snapshot.attempt_count);
+        let mut ordered = Vec::with_capacity(requests.len());
+        for (request, _) in &mut requests {
+            let Some(Body::Inserts(inserts)) = &mut request.body else {
+                return Err(inconsistent_metadata("expected insert envelope"));
+            };
+            let mut entries = inserts.requests.iter_mut().collect::<Vec<_>>();
+            entries.sort_by_key(|entry| entry.region_id);
+            let mut batch = Vec::with_capacity(entries.len());
+            for entry in entries {
+                batch.push(std::mem::take(entry));
+                slots.push(entry);
             }
-            .fail();
+            ordered.push(RegionRequest {
+                header: request.header.clone(),
+                body: Some(Body::Inserts(InsertRequests { requests: batch })),
+            });
         }
-
-        let region_requests = requests.into_iter().map(|(request, _)| request).collect();
         let prepared = self
-            .prepare_first_round(region_requests, progress.clone())
+            .prepare_first_round(ordered, progress.clone())
             .await
             .context(RequestRegionSnafu)?;
-        let metadata = bind_attempt_metadata(runtime, &prepared, &snapshot, progress.as_ref())?;
-        Ok(PreparedWriteCall::Queue(PreparedQueueCall {
-            prepared,
-            metadata,
-            runtime: Arc::clone(runtime),
-        }))
+        #[cfg(test)]
+        if let Some(barrier) = &runtime.preparation_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+
+        if !records_fit(&prepared, &snapshot, progress.as_deref(), runtime.max_bytes)? {
+            for (slot, request) in slots.into_iter().zip(prepared.into_requests()) {
+                let Some(Body::Inserts(mut inserts)) = request.body else {
+                    return Err(inconsistent_metadata("expected prepared insert"));
+                };
+                *slot = inserts
+                    .requests
+                    .pop()
+                    .ok_or_else(|| inconsistent_metadata("missing prepared insert"))?;
+            }
+            return self.prepare_legacy_write_call(requests).await;
+        }
+        if !runtime.open.load(Ordering::Acquire) {
+            return WriteQueueUnavailableSnafu.fail();
+        }
+        Ok(PreparedWriteCall::Queue(prepared))
     }
 
     async fn prepare_legacy_write_call(
@@ -283,27 +203,16 @@ impl WriteDispatcher {
         prepared: PreparedWriteCall,
         cancellation: Option<&tokio_util::sync::CancellationToken>,
         progress: Option<Arc<WriteProgress>>,
-    ) -> WriteCallOutcome {
+    ) -> MetaResult<api::region::RegionResponse> {
         match prepared {
-            PreparedWriteCall::Legacy { writes } => WriteCallOutcome {
-                result: self
-                    .execute_with_progress(writes, None, cancellation, progress)
-                    .await,
-                queue_handoff: None,
-            },
+            PreparedWriteCall::Legacy { writes } => {
+                self.execute_with_progress(writes, None, cancellation, progress)
+                    .await
+            }
             PreparedWriteCall::Queue(call) => {
-                let captured = self.execute_first_round(call.prepared).await;
-                let PreparedQueueCall {
-                    prepared: _,
-                    metadata,
-                    runtime,
-                } = call;
-                let handoff =
-                    build_handoff(runtime.as_ref(), metadata, captured.report.into_entries());
-                WriteCallOutcome {
-                    result: into_meta_result(captured.result),
-                    queue_handoff: Some(handoff),
-                }
+                let captured = self.execute_first_round(call).await;
+                drop(captured.report);
+                into_meta_result(captured.result)
             }
         }
     }
@@ -312,7 +221,7 @@ impl WriteDispatcher {
 async fn eligible_snapshot(
     partition_manager: &PartitionRuleManager,
     requests: &[(RegionRequest, EntryNotifications)],
-    planning: &QueuePlanningInput,
+    planning: &AHashMap<TableId, TableInfoRef>,
 ) -> error::Result<Option<QueueCallSnapshot>> {
     let mut region_requests = HashMap::<TableId, HashMap<RegionId, u64>>::new();
     let mut attempt_count = 0usize;
@@ -326,7 +235,7 @@ async fn eligible_snapshot(
         for insert in &inserts.requests {
             let region_id = RegionId::from_u64(insert.region_id);
             let table_id = region_id.table_id();
-            let Some(info) = planning.tables.get(&table_id) else {
+            let Some(info) = planning.get(&table_id) else {
                 return Err(inconsistent_metadata(format!(
                     "missing planning metadata for table {table_id}"
                 )));
@@ -360,7 +269,7 @@ async fn eligible_snapshot(
 
     let mut tables = HashMap::with_capacity(region_requests.len());
     for (table_id, regions) in region_requests {
-        let Some(info) = planning.tables.get(&table_id).cloned() else {
+        let Some(info) = planning.get(&table_id).cloned() else {
             return Err(inconsistent_metadata(format!(
                 "missing planning metadata for table {table_id}"
             )));
@@ -547,12 +456,12 @@ fn build_replay_policy(info: &TableInfoRef) -> ReplayPolicy {
     }
 }
 
-fn bind_attempt_metadata(
-    runtime: &WriteQueueRuntime,
+fn records_fit(
     prepared: &PreparedFirstRound,
     snapshot: &QueueCallSnapshot,
-    progress: Option<&Arc<WriteProgress>>,
-) -> error::Result<Vec<Option<BoundAttemptMeta>>> {
+    progress: Option<&WriteProgress>,
+    max_bytes: u64,
+) -> error::Result<bool> {
     let attempts = prepared.attempts();
     if attempts.len() != snapshot.attempt_count {
         return Err(inconsistent_metadata(format!(
@@ -562,24 +471,6 @@ fn bind_attempt_metadata(
         )));
     }
 
-    let shared_progress_charge = match progress {
-        Some(_progress) => {
-            let bytes = shared_progress_bytes()
-                .ok_or_else(|| inconsistent_metadata("shared write progress estimate overflow"))?;
-            let guard = runtime.budget.reserve(bytes).map_err(|reason| {
-                WriteQueueUnavailableSnafu {
-                    reason: format!(
-                        "the write queue budget cannot retain shared write progress ({reason:?})"
-                    ),
-                }
-                .build()
-            })?;
-            Some(Arc::new(guard))
-        }
-        None => None,
-    };
-
-    let mut metadata = Vec::with_capacity(attempts.len());
     for (index, attempt) in attempts.iter().enumerate() {
         if attempt.ordinal() as usize != index {
             return Err(inconsistent_metadata(format!(
@@ -608,42 +499,42 @@ fn bind_attempt_metadata(
             expectation.partition_expr_version,
         )?;
 
-        let plan_meta = build_plan_meta(&table.info, table.route_version).ok_or_else(|| {
-            inconsistent_metadata("planning table metadata cannot build PlanMeta")
-        })?;
-        let replay_policy = build_replay_policy(&table.info);
-        let shared_len = usize::from(shared_progress_charge.is_some());
-        let exclusive_bytes = estimate_request_exclusive_bytes(attempt.request(), shared_len)
-            .ok_or_else(|| inconsistent_metadata("retained request estimate overflow"))?;
-        let record_bytes = estimate_record_bytes(
-            attempt.peer(),
-            attempt.attribution(),
-            &plan_meta,
-            &replay_policy,
-            shared_len,
-        )
-        .ok_or_else(|| inconsistent_metadata("retained record estimate overflow"))?;
-        let shared = shared_progress_charge
-            .iter()
-            .cloned()
-            .collect::<Vec<SharedCharge>>();
-        let charge = RecordCharge::Estimated {
-            exclusive_bytes,
-            record_bytes,
-            shared,
-        };
-        metadata.push(Some(BoundAttemptMeta {
-            ordinal: attempt.ordinal(),
-            region_id: attempt.region_id(),
-            peer: attempt.peer().clone(),
-            peer_batch_slot: attempt.peer_batch_slot(),
-            plan_meta,
-            replay_policy,
-            retry_budget: runtime.retry_budget,
-            charge,
-        }));
+        // Check an otherwise empty queue for each record independently.
+        // Contention between records belongs to admission.
+        if !estimate_retained_bytes(attempt, table, progress)
+            .is_some_and(|bytes| bytes <= max_bytes)
+        {
+            return Ok(false);
+        }
     }
-    Ok(metadata)
+    Ok(true)
+}
+
+fn estimate_retained_bytes(
+    attempt: &PreparedAttempt,
+    table: &TablePlanSnapshot,
+    progress: Option<&WriteProgress>,
+) -> Option<u64> {
+    let shared = match progress {
+        Some(progress) if progress.has_opaque_attachments() => return None,
+        Some(_) => shared_progress_bytes()?,
+        None => 0,
+    };
+    let shared_len = usize::from(progress.is_some());
+    let request = estimate_request_exclusive_bytes(attempt.request(), shared_len)?;
+    let record = estimate_record_bytes(
+        attempt.peer(),
+        attempt.attribution(),
+        &build_plan_meta(&table.info, table.route_version)?,
+        &build_replay_policy(&table.info),
+        shared_len,
+    )?;
+    request
+        .checked_add(record)?
+        .checked_add(shared)?
+        .checked_add(REQUEST_HANDLE_ALLOWANCE)?
+        .checked_add(RECORD_STATE_ALLOWANCE)?
+        .checked_add(COMPLETION_STATE_ALLOWANCE)
 }
 
 fn validate_prepared_request(
@@ -695,151 +586,10 @@ fn into_meta_result(
     })
 }
 
-fn build_handoff(
-    runtime: &WriteQueueRuntime,
-    mut metadata: Vec<Option<BoundAttemptMeta>>,
-    entries: Vec<FirstRoundEntry>,
-) -> QueueCallHandoff {
-    let mut candidates = Vec::new();
-    let mut rejections = Vec::new();
-    for mut entry in entries {
-        let Some(disposition) = entry.queue_disposition() else {
-            continue;
-        };
-        let ordinal = entry.ordinal();
-        let region_id = entry.region_id();
-        let peer = entry.peer().clone();
-        let peer_batch_slot = entry.peer_batch_slot();
-        let capture_outcome = entry.outcome();
-        let attribution = entry.attribution().clone();
-        let Some(meta) = metadata.get_mut(ordinal as usize).and_then(Option::take) else {
-            rejections.push(QueueCandidateRejection {
-                ordinal,
-                region_id,
-                disposition,
-                reason: CandidateRejectionReason::MissingMetadata,
-            });
-            continue;
-        };
-        if meta.ordinal != ordinal
-            || meta.region_id != region_id
-            || meta.peer_batch_slot != peer_batch_slot
-            || !same_peer(&meta.peer, &peer)
-        {
-            rejections.push(QueueCandidateRejection {
-                ordinal,
-                region_id,
-                disposition,
-                reason: CandidateRejectionReason::InconsistentMetadata,
-            });
-            continue;
-        }
-        let request = match entry.take_request() {
-            Ok(Some(request)) => request,
-            Ok(None) => {
-                rejections.push(QueueCandidateRejection {
-                    ordinal,
-                    region_id,
-                    disposition,
-                    reason: CandidateRejectionReason::MissingRequest,
-                });
-                continue;
-            }
-            Err(_) => {
-                rejections.push(QueueCandidateRejection {
-                    ordinal,
-                    region_id,
-                    disposition,
-                    reason: CandidateRejectionReason::SharedRequest,
-                });
-                continue;
-            }
-        };
-        let Some(hint) = candidate_hint(capture_outcome) else {
-            rejections.push(QueueCandidateRejection {
-                ordinal,
-                region_id,
-                disposition,
-                reason: CandidateRejectionReason::InconsistentMetadata,
-            });
-            continue;
-        };
-        let init = RecordInit {
-            first_peer: peer,
-            first_round_ordinal: ordinal,
-            peer_batch_slot,
-            first_round_outcome: disposition,
-            retry_hint: hint,
-            attribution,
-            request,
-            plan_meta: meta.plan_meta,
-            replay_policy: meta.replay_policy,
-            retry_budget: meta.retry_budget,
-            charge: meta.charge,
-        };
-        let record = match Record::new(init) {
-            Ok(record) => record,
-            Err(error) => {
-                rejections.push(QueueCandidateRejection {
-                    ordinal,
-                    region_id,
-                    disposition,
-                    reason: CandidateRejectionReason::InvalidRecord(error),
-                });
-                continue;
-            }
-        };
-        let (Some(exclusive_bytes), Some(record_bytes)) =
-            (record.exclusive_bytes(), record.record_bytes())
-        else {
-            rejections.push(QueueCandidateRejection {
-                ordinal,
-                region_id,
-                disposition,
-                reason: CandidateRejectionReason::InvalidRecord(
-                    RecordInitError::UnsupportedRequest,
-                ),
-            });
-            continue;
-        };
-        match runtime
-            .budget
-            .reserve_components(exclusive_bytes, record_bytes, 0)
-        {
-            Ok(reservation) => candidates.push(QueueRetryCandidate {
-                ordinal,
-                region_id,
-                disposition,
-                record,
-                _reservation: reservation,
-            }),
-            Err(reason) => rejections.push(QueueCandidateRejection {
-                ordinal,
-                region_id,
-                disposition,
-                reason: CandidateRejectionReason::Budget(reason),
-            }),
-        }
-    }
-    QueueCallHandoff {
-        candidates,
-        rejections,
-    }
-}
-
-fn candidate_hint(outcome: CaptureOutcome) -> Option<RetryHint> {
-    match outcome {
-        CaptureOutcome::Retryable { hint } | CaptureOutcome::Unknown { hint } => Some(hint),
-        CaptureOutcome::Applied { .. }
-        | CaptureOutcome::Terminal { .. }
-        | CaptureOutcome::Unadmittable { .. } => None,
-    }
-}
-
 fn shared_progress_bytes() -> Option<u64> {
     size_of::<WriteProgress>()
         .checked_add(2 * size_of::<usize>())?
-        .checked_add(size_of::<crate::write_queue::ledger::ChargeGuard>())?
+        .checked_add(size_of::<ChargeGuard>())?
         .checked_add(2 * size_of::<usize>())
         .and_then(|bytes| u64::try_from(bytes).ok())
 }
@@ -851,8 +601,7 @@ fn estimate_record_bytes(
     replay_policy: &ReplayPolicy,
     shared_len: usize,
 ) -> Option<u64> {
-    let mut total = u64::try_from(size_of::<Record>()).ok()?;
-    total = add(total, u64::try_from(peer.addr.capacity()).ok()?)?;
+    let mut total = u64::try_from(peer.addr.capacity()).ok()?;
     total = add(
         total,
         u64::try_from(
@@ -865,7 +614,7 @@ fn estimate_record_bytes(
     )?;
     for column in &plan_meta.columns {
         total = add(total, u64::try_from(column.schema.name.capacity()).ok()?)?;
-        total = add(total, estimate_string_map(&column.schema.metadata())?)?;
+        total = add(total, estimate_string_map(column.schema.metadata())?)?;
     }
     total = add(total, u64::try_from(replay_policy.engine.capacity()).ok()?)?;
     total = add(
@@ -884,17 +633,7 @@ fn add(left: u64, right: u64) -> Option<u64> {
 }
 
 fn estimate_string_map(map: &HashMap<String, String>) -> Option<u64> {
-    let capacity = map.capacity();
-    if capacity == 0 {
-        return Some(0);
-    }
-    let buckets = capacity.checked_next_power_of_two()?;
-    let mut total = u64::try_from(
-        buckets
-            .checked_mul(size_of::<(String, String)>())?
-            .checked_add(buckets)?,
-    )
-    .ok()?;
+    let mut total = estimate_map_storage(map)?;
     for (key, value) in map {
         total = add(total, u64::try_from(key.capacity()).ok()?)?;
         total = add(total, u64::try_from(value.capacity()).ok()?)?;
@@ -902,17 +641,25 @@ fn estimate_string_map(map: &HashMap<String, String>) -> Option<u64> {
     Some(total)
 }
 
-fn estimate_generic_map<K, V>(capacity: usize) -> Option<u64> {
+/// Rust 1.100.1 std HashMap uses hashbrown. A clone preserves the bucket
+/// count. Draining it restores the full usable capacity even when tombstones
+/// reduce the original map's reported capacity. Neither operation changes
+/// the retained map or its strings.
+fn estimate_map_storage<K: Clone, V: Clone>(map: &HashMap<K, V>) -> Option<u64> {
+    let mut probe = map.clone();
+    drop(probe.drain());
+    let capacity = probe.capacity();
     if capacity == 0 {
         return Some(0);
     }
+    // The usable capacity is 3/4 or 7/8 of a power of two. Control bytes
+    // start at a group boundary and end with one replicated group. The
+    // widest group in this toolchain is a 128-bit SIMD vector.
     let buckets = capacity.checked_next_power_of_two()?;
-    u64::try_from(
-        buckets
-            .checked_mul(size_of::<(K, V)>())?
-            .checked_add(buckets)?,
-    )
-    .ok()
+    let group = size_of::<u128>();
+    let data = buckets.checked_mul(size_of::<(K, V)>())?;
+    let controls = data.checked_next_multiple_of(group)?;
+    u64::try_from(controls.checked_add(buckets)?.checked_add(group)?).ok()
 }
 
 fn estimate_request_exclusive_bytes(request: &RegionRequest, shared_len: usize) -> Option<u64> {
@@ -941,14 +688,8 @@ fn add_query_context(query: &QueryContext, mut total: u64) -> Option<u64> {
     total = add(total, u64::try_from(query.timezone.capacity()).ok()?)?;
     total = add(total, estimate_string_map(&query.extensions)?)?;
     if let Some(snapshot) = &query.snapshot_seqs {
-        total = add(
-            total,
-            estimate_generic_map::<u64, u64>(snapshot.sst_min_sequences.capacity())?,
-        )?;
-        total = add(
-            total,
-            estimate_generic_map::<u64, u64>(snapshot.snapshot_seqs.capacity())?,
-        )?;
+        total = add(total, estimate_map_storage(&snapshot.sst_min_sequences)?)?;
+        total = add(total, estimate_map_storage(&snapshot.snapshot_seqs)?)?;
     }
     Some(total)
 }

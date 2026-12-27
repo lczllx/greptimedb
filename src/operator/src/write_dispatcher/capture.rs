@@ -310,6 +310,15 @@ impl PreparedFirstRound {
     pub(crate) fn attempts(&self) -> &[PreparedAttempt] {
         &self.attempts
     }
+
+    /// Recover the single-entry requests in ordinal order before dispatch.
+    pub(crate) fn into_requests(self) -> impl Iterator<Item = RegionRequest> {
+        // Single-entry batches may share the attempt's request.
+        drop(self.batches);
+        self.attempts
+            .into_iter()
+            .map(|attempt| Arc::unwrap_or_clone(attempt.request))
+    }
 }
 
 impl WriteDispatcher {

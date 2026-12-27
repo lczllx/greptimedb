@@ -122,7 +122,6 @@ use crate::req_convert::insert::{
 };
 use crate::statement::StatementExecutor;
 use crate::statement::ddl::is_retention_ttl;
-use crate::write_dispatcher::queue::{QueuePlanningInput, WriteCallOutcome};
 use crate::write_dispatcher::{WriteDispatcher, WriteDispatcherRef};
 
 pub struct Inserter {
@@ -1845,7 +1844,7 @@ impl Inserter {
             && instant_requests.requests.is_empty()
             && !flow_notification_task.has_subscribers()
             && !flow_notification_task.has_unresolved_flows())
-        .then(|| QueuePlanningInput::new(table_infos.clone(), true));
+        .then_some(table_infos);
 
         self.dispatch_normal_region_requests(
             normal_requests,
@@ -1919,12 +1918,12 @@ impl Inserter {
         write_cost: usize,
         permit: Option<PendingRowsPermit>,
         flow_notification_task: FlowNotificationTask,
-        planning: Option<QueuePlanningInput>,
+        planning: Option<&HashMap<TableId, Arc<TableInfo>>>,
     ) -> Result<Output> {
         let dispatcher = self.write_dispatcher.clone();
         let progress = ctx.write_progress().cloned();
         let prepared = dispatcher
-            .prepare_write_call(requests, planning.as_ref(), progress.clone())
+            .prepare_write_call(requests, planning, progress.clone())
             .await?;
         // Dropping the caller stops retries without abandoning in-flight writes.
         let cancellation = CancellationToken::new();
@@ -1933,15 +1932,9 @@ impl Inserter {
         let notification_pending_timestamps = self.notification_pending_timestamps.clone();
         let result = common_runtime::spawn_global(async move {
             let _permit = permit;
-            let WriteCallOutcome {
-                result,
-                queue_handoff,
-            } = dispatcher
+            let result = dispatcher
                 .execute_prepared_write_call(prepared, Some(&cancellation), progress)
                 .await;
-            // No queue Store exists in this stage: dropping the handoff releases
-            // every reserved candidate resource without claiming it was queued.
-            drop(queue_handoff);
             // A partly failed request still persists the entries it acknowledged.
             flow_notification_task
                 .notify_acknowledged(node_manager, notification_pending_timestamps);
@@ -1966,7 +1959,7 @@ impl Inserter {
         ctx: &QueryContextRef,
         flow_notification_task: FlowNotificationTask,
         notifications: crate::write_dispatcher::EntryNotifications,
-        planning: Option<QueuePlanningInput>,
+        planning: Option<&HashMap<TableId, Arc<TableInfo>>>,
     ) -> Result<Output> {
         let request_factory = RegionRequestFactory::new(RegionRequestHeader {
             tracing_context: TracingContext::from_current_span().to_w3c(),
@@ -7146,6 +7139,139 @@ mod tests {
             datanode_rx,
             flownode_rx,
         )
+    }
+
+    #[tokio::test]
+    async fn test_queue_owner_at_insert_batch_boundary() {
+        use crate::write_dispatcher::queue::WriteQueueRuntime;
+
+        let backend = prepare_mocked_backend().await;
+        let retryable = common_meta::error::Error::RetryLater {
+            source: common_error::ext::BoxedError::new(
+                common_meta::error::UnexpectedSnafu {
+                    err_msg: "entry rejected",
+                }
+                .build(),
+            ),
+            clean_poisons: false,
+        };
+        let (inserter, mut sent, _flows) =
+            ack_test_inserter(&backend, 2, None, vec![vec![(0, retryable)]], false).await;
+        let mut inserter = inserter.with_distributed_writes(true);
+        let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
+        let dispatcher = Arc::into_inner(inserter.write_dispatcher).unwrap();
+        inserter.write_dispatcher = Arc::new(dispatcher.with_write_queue(runtime.clone()));
+
+        // The shared fixture uses bare region numbers. Register a second
+        // table with the same partitions and full physical Region IDs.
+        let (_, route) = inserter
+            .partition_manager
+            .find_physical_table_route_with_id(1)
+            .await
+            .unwrap();
+        let mut routes = route.region_routes.clone();
+        for route in &mut routes {
+            route.region.id = RegionId::new(2, route.region.id.region_number());
+        }
+        let mut info = new_test_table_info(2, "table_2", [1, 2, 3].into_iter());
+        info.meta.engine = common_catalog::consts::MITO2_ENGINE.into();
+        info.meta.column_ids = vec![0, 1, 2];
+        common_meta::key::TableMetadataManager::new(backend.clone())
+            .create_table_metadata(
+                info.clone(),
+                common_meta::key::table_route::TableRouteValue::physical(routes),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let tables = HashMap::from_iter([(2, Arc::new(info))]);
+        let ctx = Arc::new(QueryContext::with(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+        ));
+        let partitions = inserter
+            .partition_manager
+            .find_physical_partition_info(2)
+            .await
+            .unwrap();
+        let partition = partitions
+            .partitions
+            .iter()
+            .find(|p| p.id.region_number() == 3)
+            .unwrap();
+        let entry = |timestamp| {
+            let mut insert = timestamp_insert(2, 3, &[timestamp]);
+            insert.partition_expr_version = Some(api::v1::PartitionExprVersion {
+                value: partition.partition_expr_version.unwrap(),
+            });
+            insert
+        };
+        let batch = || InstantAndNormalInsertRequests {
+            normal_requests: RegionInsertRequests {
+                requests: vec![entry(10), entry(20)],
+            },
+            ..Default::default()
+        };
+
+        // A retryable partial response on a multi-entry batch stops after round one.
+        inserter
+            .do_request(batch(), &tables, &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(sent.try_recv().unwrap(), 2);
+        assert!(sent.try_recv().is_err());
+        inserter.do_request(batch(), &tables, &ctx).await.unwrap();
+        assert_eq!(sent.try_recv().unwrap(), 2);
+
+        runtime.close();
+        let error = inserter
+            .do_request(batch(), &tables, &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::error::Error::WriteQueueUnavailable { .. }
+        ));
+        assert!(sent.try_recv().is_err());
+
+        // A closed runtime makes an accidental Queue selection observable.
+        let mut mixed = batch();
+        mixed.normal_requests.requests[1] = timestamp_insert(1, 3, &[20]);
+        let mut mixed_tables = tables.clone();
+        mixed_tables.insert(
+            1,
+            Arc::new(new_test_table_info(1, "table_1", [1, 2, 3].into_iter())),
+        );
+        inserter
+            .do_request(mixed, &mixed_tables, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(sent.try_recv().unwrap(), 2);
+
+        let confirmed = Arc::new(
+            QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME).with_confirmed_writes(),
+        );
+        inserter
+            .do_request(batch(), &tables, &confirmed)
+            .await
+            .unwrap();
+        assert_eq!(sent.try_recv().unwrap(), 2);
+
+        // Unlike subscribed rows, an unresolved lookup has no notification
+        // entries to independently disqualify it at the dispatcher.
+        inserter.table_flownode_set_cache = Arc::new(common_meta::cache::CacheContainer::new(
+            "unresolved".into(),
+            Cache::new(10),
+            Arc::new(|_| {
+                Box::pin(async {
+                    common_meta::error::UnexpectedSnafu { err_msg: "kv down" }.fail()
+                })
+            }),
+            common_meta::instruction::CacheIdent::table_id_key,
+        ));
+        inserter.do_request(batch(), &tables, &ctx).await.unwrap();
+        assert_eq!(sent.try_recv().unwrap(), 2);
+        assert!(sent.try_recv().is_err());
     }
 
     async fn settle_flow_budget(inserter: &Inserter) {
