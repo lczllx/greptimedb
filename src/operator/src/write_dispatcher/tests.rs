@@ -3459,7 +3459,7 @@ async fn capture_dispatcher_for_peers(a: &Peer, b: &Peer) -> WriteDispatcher {
     WriteDispatcher::new(Arc::new(NodeClients::default()), partition_manager)
 }
 
-fn capture_transport_error(
+pub(crate) fn capture_transport_error(
     disposition: SubmissionDisposition,
     hint: RetryHint,
     err_msg: &str,

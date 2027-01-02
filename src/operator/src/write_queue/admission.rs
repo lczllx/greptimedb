@@ -244,6 +244,11 @@ struct AdmissionState {
 }
 
 impl Admission {
+    /// Observes the gate for owner selection without reserving capacity.
+    pub(crate) fn is_open(&self) -> bool {
+        self.inner.state.lock().queue == QueueState::Open
+    }
+
     /// Creates an open admission boundary over the given budget.
     pub(crate) fn new(budget: MemoryBudget) -> Self {
         Self::with_id_counter(budget, Some(0))

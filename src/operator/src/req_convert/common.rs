@@ -407,7 +407,7 @@ fn semantic_type(table_info: &TableInfo, column: &str) -> Result<SemanticType> {
     Ok(semantic_type_at(&table_info.meta, column_index))
 }
 
-fn semantic_type_at(table_meta: &TableMeta, column_index: usize) -> SemanticType {
+pub(crate) fn semantic_type_at(table_meta: &TableMeta, column_index: usize) -> SemanticType {
     if table_meta.schema.timestamp_index() == Some(column_index) {
         SemanticType::Timestamp
     } else if table_meta.primary_key_indices.contains(&column_index) {
