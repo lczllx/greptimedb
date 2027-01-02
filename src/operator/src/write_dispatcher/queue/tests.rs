@@ -76,6 +76,7 @@ use crate::write_dispatcher::queue::{
     retained_bytes, table_metadata_bytes, validation_order,
 };
 use crate::write_dispatcher::{EntryNotifications, WriteDispatcher, WriteRetryOptions};
+use crate::write_queue::FirstRoundOutcome;
 
 const TABLE_1: TableId = 1;
 const TABLE_2: TableId = 2;
@@ -311,6 +312,7 @@ enum Reply {
     Overreported,
     RetryablePartial,
     UnknownRetryable,
+    NotSubmitted,
 }
 
 #[derive(Clone)]
@@ -391,6 +393,13 @@ impl Datanode for RecordingHandler {
                     assert!(inserts.requests.len() > 1);
                     failures.push((slot, retryable_error(insert.region_id)));
                 }
+                Reply::NotSubmitted => {
+                    return Err(crate::write_dispatcher::tests::capture_transport_error(
+                        SubmissionDisposition::NotSubmitted,
+                        RetryHint::NonRetryable,
+                        "connect failed",
+                    ));
+                }
                 Reply::UnknownRetryable => {
                     assert_eq!(inserts.requests.len(), 1, "expected a single-entry RPC");
                     return Err(retryable_error(insert.region_id));
@@ -460,30 +469,22 @@ async fn test_per_record_limit_precedes_owner_selection() {
     let limit = retained_bytes(&inserts[0], header, &snapshot, false, u64::MAX).unwrap();
     for (max, fits) in [(limit - 1, false), (limit, true), (limit + 1, true)] {
         assert_eq!(
-            all_records_fit_individually(&inserts[..1], Some(header), &snapshot, false, max),
+            all_records_fit_individually(&inserts[..1], header, &snapshot, false, max),
             fits
         );
     }
     assert!(all_records_fit_individually(
-        inserts,
-        Some(header),
-        &snapshot,
-        false,
-        limit
+        inserts, header, &snapshot, false, limit
     ));
     assert!(!all_records_fit_individually(
         inserts,
-        Some(header),
+        header,
         &snapshot,
         false,
         limit - 1
     ));
     assert!(!all_records_fit_individually(
-        inserts,
-        Some(header),
-        &snapshot,
-        true,
-        limit
+        inserts, header, &snapshot, true, limit
     ));
 
     // A larger allocation with unchanged contents must increase the charge.
@@ -767,7 +768,7 @@ async fn test_queue_preparation_retains_original_rows() {
         panic!("ordinary inserts must reach queue preparation")
     };
     assert_eq!(
-        prepared.attempts()[1]
+        prepared.first_round.attempts()[1]
             .request
             .rows
             .as_ref()
@@ -1061,7 +1062,7 @@ async fn test_routed_ordinals_and_first_error_are_independent_of_peer_grouping()
             else {
                 panic!("routed call must select queue");
             };
-            let captured = dispatcher.execute_first_round(prepared).await;
+            let captured = dispatcher.execute_first_round(prepared.first_round).await;
             let entries = &captured.entries;
             assert_eq!(entries.len(), 4);
             for (i, (region, value)) in [(1, 1), (1, 3), (2, 20), (2, 21)].into_iter().enumerate() {
@@ -1200,6 +1201,7 @@ async fn test_full_region_order_and_peer_slots_across_tables() {
         panic!("eligible call must use queue");
     };
     let slots = prepared
+        .first_round
         .attempts()
         .iter()
         .map(|attempt| {
@@ -1426,6 +1428,233 @@ async fn test_oversized_request_keeps_legacy_retries() {
 }
 
 #[tokio::test]
+async fn test_partial_handoff_preserves_request_and_plan() {
+    let env = two_regions(1).await;
+    let region = RegionId::new(TABLE_1, 2);
+    let runtime = Arc::new(WriteQueueRuntime::with_limits(
+        1 << 20,
+        1,
+        Duration::from_secs(17),
+    ));
+    let handler = RecordingHandler::new(vec![(region, Reply::RetryablePartial)]);
+    let dispatcher = env.dispatcher(handler, &runtime, 0);
+    let request = env.request(&[(TABLE_1, 2, 2), (TABLE_1, 1, 1)]);
+    let Some(Body::Inserts(inserts)) = &request.body else {
+        unreachable!()
+    };
+    let original = &inserts.requests[0];
+    let rows = original.rows.as_ref().unwrap().rows.as_ptr();
+    let version = original.partition_expr_version;
+    let progress = Arc::new(WriteProgress::default());
+    let PreparedWriteCall::Queue(call) = dispatcher
+        .prepare_write_call(
+            prepare_requests(request),
+            Some(&env.table_infos),
+            Some(progress.clone()),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected queue")
+    };
+    let (result, records) = dispatcher.execute_queue_call(call, None).await;
+    assert!(result.is_err());
+    assert_eq!(progress.written(), 1);
+    assert_eq!(records.len(), 1);
+    let record = records[0].record();
+    assert_eq!(
+        record.first_round_outcome(),
+        FirstRoundOutcome::RetryableFailure
+    );
+    assert_eq!(record.retry_hint(), RetryHint::Retryable);
+    assert_eq!(record.region_id(), region);
+    assert_eq!(record.first_peer(), &peer(1));
+    assert_eq!(
+        (record.first_round_ordinal(), record.peer_batch_slot()),
+        (1, 1)
+    );
+    assert_eq!(record.attribution().try_row_count().unwrap(), 2);
+    assert_eq!(record.retry_budget(), Duration::from_secs(17));
+    let plan = record.plan_meta();
+    assert_eq!(plan.table, env.table_infos[&TABLE_1].ident);
+    assert_eq!(plan.route_version, 0);
+    use api::v1::SemanticType;
+    assert_eq!(
+        plan.columns
+            .iter()
+            .map(|c| (c.column_id, c.semantic_type))
+            .collect::<Vec<_>>(),
+        [
+            (1, SemanticType::Tag),
+            (2, SemanticType::Timestamp),
+            (3, SemanticType::Field)
+        ]
+    );
+    for (column, expected) in plan
+        .columns
+        .iter()
+        .zip(env.table_infos[&TABLE_1].meta.schema.column_schemas())
+    {
+        assert_eq!(&column.schema, expected);
+    }
+    assert_eq!(record.replay_policy().engine, MITO2_ENGINE);
+    let retained = records[0].retained_request_for_test();
+    let Some(Body::Inserts(batch)) = &retained.request().body else {
+        unreachable!()
+    };
+    assert_eq!(batch.requests.len(), 1);
+    assert_eq!(batch.requests[0].partition_expr_version, version);
+    assert_eq!(batch.requests[0].rows.as_ref().unwrap().rows.as_ptr(), rows);
+    drop(records);
+    assert!(runtime.budget.retained_bytes() > 0);
+    drop(retained);
+    assert_eq!(runtime.budget.retained_bytes(), 0);
+    assert_eq!(runtime.budget.retained_records(), 0);
+}
+
+#[tokio::test]
+async fn test_handoff_shares_progress_and_preserves_rejected_error() {
+    let env = two_regions(2).await;
+    let first = RegionId::new(TABLE_1, 1);
+    let second = RegionId::new(TABLE_1, 2);
+    for limit in [1, 2] {
+        let handler = RecordingHandler::new(vec![
+            (first, Reply::NotSubmitted),
+            (second, Reply::UnknownRetryable),
+        ]);
+        let runtime = Arc::new(WriteQueueRuntime::with_limits(
+            1 << 20,
+            limit,
+            Duration::from_secs(30),
+        ));
+        let dispatcher = env.dispatcher(handler.clone(), &runtime, 3);
+        let progress = Arc::new(WriteProgress::default());
+        let request = env.request(&[(TABLE_1, 1, 1), (TABLE_1, 2, 1)]);
+        let PreparedWriteCall::Queue(call) = dispatcher
+            .prepare_write_call(
+                prepare_requests(request),
+                Some(&env.table_infos),
+                Some(progress.clone()),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected queue")
+        };
+        let per_record = retained_bytes(
+            &call.first_round.attempts()[0].request,
+            call.header_bytes,
+            &call.snapshot,
+            true,
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(runtime.budget.retained_bytes(), 0);
+        let (result, mut records) = dispatcher.execute_queue_call(call, None).await;
+        let error = result.unwrap_err();
+        assert_eq!(handler.call_count(), 2);
+        assert_eq!(records.len(), limit as usize);
+        assert_eq!(runtime.budget.retained_records(), limit);
+        assert_eq!(
+            records[0].record().first_round_outcome(),
+            FirstRoundOutcome::NotSubmitted
+        );
+        assert_eq!(records[0].record().retry_hint(), RetryHint::NonRetryable);
+        if limit == 1 {
+            assert!(matches!(error, Error::RetryLater { source, .. }
+                if source.to_string().contains(&format!("failed region {}", second.as_u64()))));
+        } else {
+            assert_eq!(
+                error.submission_disposition(),
+                SubmissionDisposition::NotSubmitted
+            );
+            assert_eq!(
+                records[1].record().first_round_outcome(),
+                FirstRoundOutcome::Unknown
+            );
+            assert_eq!(
+                runtime.budget.retained_bytes(),
+                2 * per_record - super::shared_progress_bytes().unwrap()
+            );
+            drop(records.remove(0));
+        }
+        assert_eq!(runtime.budget.retained_bytes(), per_record);
+        assert_eq!(progress.written(), 0);
+        assert_eq!(Arc::strong_count(&progress), 2);
+        drop(records);
+        assert_eq!(Arc::strong_count(&progress), 1);
+        assert_eq!(runtime.budget.retained_bytes(), 0);
+        assert_eq!(runtime.budget.retained_records(), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_candidate_byte_rejection_does_not_skip_smaller_sibling() {
+    let env = two_regions(2).await;
+    let first = RegionId::new(TABLE_1, 1);
+    let second = RegionId::new(TABLE_1, 2);
+    let handler = RecordingHandler::new(vec![
+        (first, Reply::UnknownRetryable),
+        (second, Reply::UnknownRetryable),
+    ]);
+    let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
+    let dispatcher = env.dispatcher(handler, &runtime, 0);
+    let request = env.request(&[(TABLE_1, 1, 32), (TABLE_1, 2, 1)]);
+    let PreparedWriteCall::Queue(call) = dispatcher
+        .prepare_write_call(prepare_requests(request), Some(&env.table_infos), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected queue")
+    };
+    let small = retained_bytes(
+        &call.first_round.attempts()[1].request,
+        call.header_bytes,
+        &call.snapshot,
+        false,
+        u64::MAX,
+    )
+    .unwrap();
+    let other = runtime.budget.reserve(runtime.max_bytes - small).unwrap();
+    let (result, records) = dispatcher.execute_queue_call(call, None).await;
+    assert!(matches!(result, Err(Error::RetryLater { source, .. })
+        if source.to_string().contains(&format!("failed region {}", first.as_u64()))));
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].record().region_id(), second);
+    assert_eq!(runtime.budget.retained_bytes(), runtime.max_bytes);
+    drop(records);
+    assert_eq!(runtime.budget.retained_bytes(), runtime.max_bytes - small);
+    drop(other);
+    assert_eq!(runtime.budget.retained_bytes(), 0);
+}
+
+#[tokio::test]
+async fn test_cancelled_handoff_keeps_first_round_error() {
+    let env = two_regions(1).await;
+    let handler = RecordingHandler::new(vec![(RegionId::new(TABLE_1, 1), Reply::UnknownRetryable)]);
+    let runtime = Arc::new(WriteQueueRuntime::new(1 << 20));
+    let dispatcher = env.dispatcher(handler.clone(), &runtime, 3);
+    let PreparedWriteCall::Queue(call) = dispatcher
+        .prepare_write_call(
+            prepare_requests(env.request(&[(TABLE_1, 1, 1)])),
+            Some(&env.table_infos),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected queue")
+    };
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let (result, records) = dispatcher.execute_queue_call(call, Some(&token)).await;
+    assert!(matches!(result, Err(Error::RetryLater { .. })));
+    assert!(records.is_empty());
+    assert_eq!(handler.call_count(), 1);
+    assert_eq!(runtime.budget.retained_bytes(), 0);
+}
+
+#[tokio::test]
 async fn test_queue_owned_call_captures_first_round_without_inline_retry() {
     let env = two_regions(1).await;
     let region = RegionId::new(TABLE_1, 1);
@@ -1473,12 +1702,13 @@ async fn test_owner_remains_immutable_and_closed_queue_refuses_before_rpc() {
         )
         .await
         .unwrap();
-    assert!(matches!(prepared, PreparedWriteCall::Queue(_)));
+    let PreparedWriteCall::Queue(call) = prepared else {
+        panic!("expected queue")
+    };
     runtime.close();
-    let outcome = dispatcher
-        .execute_prepared_write_call(prepared, None, None)
-        .await;
-    assert!(outcome.is_err());
+    let (outcome, records) = dispatcher.execute_queue_call(call, None).await;
+    assert!(matches!(outcome, Err(Error::RetryLater { .. })));
+    assert!(records.is_empty());
     assert_eq!(
         handler.call_count(),
         1,

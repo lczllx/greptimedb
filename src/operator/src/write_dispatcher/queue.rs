@@ -17,8 +17,8 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use ahash::HashMap as AHashMap;
 use api::v1::region::{
@@ -29,6 +29,7 @@ use api::v1::{
     column_data_type_extension::TypeExt, json_value::Value as ProtoJsonValue, value::ValueData,
 };
 use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
+use common_error::ext::ErrorExt;
 use common_meta::error::Error as MetaError;
 use common_meta::error::Result as MetaResult;
 use common_meta::peer::{Peer, PeerRef};
@@ -39,25 +40,31 @@ use datatypes::value::Value as DatatypesValue;
 use partition::manager::{PartitionInfoWithVersion, PartitionRuleManager};
 use session::write_progress::WriteProgress;
 use snafu::{OptionExt, ResultExt};
+use store_api::codec::PrimaryKeyEncoding;
 use store_api::metric_engine_consts::{
     MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PRIMARY_KEY_ENCODING,
 };
 use store_api::mito_engine_options::APPEND_MODE_KEY;
 use store_api::storage::{RegionId, TableId};
 use table::metadata::{TableInfoRef, TableType};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{self, RequestRegionSnafu, UnexpectedSnafu};
-use crate::write_dispatcher::capture::PreparedFirstRound;
+use crate::req_convert::common::semantic_type_at;
+use crate::write_dispatcher::capture::{FirstRoundEntry, PreparedFirstRound};
 use crate::write_dispatcher::{EntryNotifications, WriteDispatcher};
 use crate::write_queue::{
-    COMPLETION_STATE_ALLOWANCE, ChargeGuard, ColumnCompatibility, RECORD_STATE_ALLOWANCE,
-    REQUEST_HANDLE_ALLOWANCE, SharedCharge,
+    Admission, AdmittedRecord, COMPLETION_STATE_ALLOWANCE, ChargeGuard, ColumnCompatibility,
+    FlowDecision, MemoryBudget, PlanMeta, QueueState, RECORD_STATE_ALLOWANCE,
+    REQUEST_HANDLE_ALLOWANCE, Record, RecordCharge, RecordInit, ReplayPolicy, SharedCharge,
 };
 
 /// Internal, default-disabled write queue runtime state.
 pub(crate) struct WriteQueueRuntime {
     max_bytes: u64,
-    open: AtomicBool,
+    budget: MemoryBudget,
+    admission: Admission,
+    retry_budget: Duration,
     #[cfg(test)]
     preparation_barrier: Option<tokio::sync::Barrier>,
 }
@@ -65,9 +72,16 @@ pub(crate) struct WriteQueueRuntime {
 impl WriteQueueRuntime {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(max_bytes: u64) -> Self {
+        Self::with_limits(max_bytes, 100_000, Duration::from_secs(300))
+    }
+
+    fn with_limits(max_bytes: u64, max_records: u64, retry_budget: Duration) -> Self {
+        let budget = MemoryBudget::new(max_bytes, max_records);
         Self {
             max_bytes,
-            open: AtomicBool::new(true),
+            admission: Admission::new(budget.clone()),
+            budget,
+            retry_budget,
             #[cfg(test)]
             preparation_barrier: None,
         }
@@ -75,7 +89,7 @@ impl WriteQueueRuntime {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn close(&self) {
-        self.open.store(false, Ordering::Release);
+        let _ = self.admission.transition(QueueState::Draining);
     }
 }
 
@@ -84,7 +98,15 @@ pub(crate) enum PreparedWriteCall {
     Legacy {
         writes: Vec<(PeerRef, RegionRequest, EntryNotifications)>,
     },
-    Queue(PreparedFirstRound),
+    Queue(PreparedQueueCall),
+}
+
+/// Keeps the selected owner and planning inputs stable through the first RPC round.
+pub(crate) struct PreparedQueueCall {
+    first_round: PreparedFirstRound,
+    runtime: Arc<WriteQueueRuntime>,
+    snapshot: QueueCallSnapshot,
+    header_bytes: u64,
 }
 
 struct RegionExpectation {
@@ -93,7 +115,7 @@ struct RegionExpectation {
 }
 
 struct TablePlanSnapshot {
-    table_version: u64,
+    info: TableInfoRef,
     route_version: u64,
     metadata_bytes: Option<u64>,
     regions: HashMap<RegionId, RegionExpectation>,
@@ -137,9 +159,12 @@ impl WriteDispatcher {
         else {
             return self.prepare_legacy_write_call(requests).await;
         };
+        let Some(header_bytes) = header_bytes(request.header.as_ref()) else {
+            return self.prepare_legacy_write_call(requests).await;
+        };
         if !all_records_fit_individually(
             &inserts.requests,
-            header_bytes(request.header.as_ref()),
+            header_bytes,
             &snapshot,
             progress.is_some(),
             runtime.max_bytes,
@@ -177,10 +202,15 @@ impl WriteDispatcher {
 
         // The last open observation selects the owner. Later closure cannot
         // send a prepared call back through inline retries.
-        if !runtime.open.load(Ordering::Acquire) {
+        if !runtime.admission.is_open() {
             return Err(error::write_queue_unavailable());
         }
-        Ok(PreparedWriteCall::Queue(prepared))
+        Ok(PreparedWriteCall::Queue(PreparedQueueCall {
+            first_round: prepared,
+            runtime: runtime.clone(),
+            snapshot,
+            header_bytes,
+        }))
     }
 
     async fn prepare_legacy_write_call(
@@ -195,7 +225,7 @@ impl WriteDispatcher {
     pub(crate) async fn execute_prepared_write_call(
         &self,
         prepared: PreparedWriteCall,
-        cancellation: Option<&tokio_util::sync::CancellationToken>,
+        cancellation: Option<&CancellationToken>,
         progress: Option<Arc<WriteProgress>>,
     ) -> MetaResult<api::region::RegionResponse> {
         match prepared {
@@ -204,11 +234,56 @@ impl WriteDispatcher {
                     .await
             }
             PreparedWriteCall::Queue(call) => {
-                let captured = self.execute_first_round(call).await;
-                drop(captured.entries);
-                into_meta_result(captured.result)
+                let (result, records) = self.execute_queue_call(call, cancellation).await;
+                // Until the store is installed, drop settles these as ReplayNotSent.
+                drop(records);
+                result
             }
         }
+    }
+
+    /// Hands off candidates only after the complete report, in original ordinal order.
+    async fn execute_queue_call(
+        &self,
+        call: PreparedQueueCall,
+        cancellation: Option<&CancellationToken>,
+    ) -> (MetaResult<api::region::RegionResponse>, Vec<AdmittedRecord>) {
+        let captured = self.execute_first_round(call.first_round).await;
+        if captured.result.is_ok() {
+            return (into_meta_result(captured.result), Vec::new());
+        }
+        let mut records = Vec::new();
+        let mut progress_charge = None;
+        let mut first_failure = None;
+        for mut entry in captured.entries {
+            let Some(error) = entry.error.take() else {
+                continue;
+            };
+            if !cancellation.is_some_and(CancellationToken::is_cancelled)
+                && let Some(record) = call.snapshot.candidate(
+                    entry,
+                    error.retry_hint(),
+                    call.header_bytes,
+                    &call.runtime,
+                    &mut progress_charge,
+                )
+                && !cancellation.is_some_and(CancellationToken::is_cancelled)
+                && let Ok(admitted) = call.runtime.admission.admit(record)
+            {
+                records.push(admitted);
+                continue;
+            }
+            // Terminal, local and rejected errors outrank admitted candidates.
+            first_failure.get_or_insert(error);
+        }
+        let result = match first_failure {
+            Some(error) => {
+                drop(captured.result);
+                Err(error)
+            }
+            None => captured.result,
+        };
+        (into_meta_result(result), records)
     }
 }
 
@@ -222,6 +297,78 @@ fn into_meta_result(
 }
 
 impl QueueCallSnapshot {
+    fn candidate(
+        &self,
+        entry: FirstRoundEntry,
+        retry_hint: common_error::ext::RetryHint,
+        header: u64,
+        runtime: &WriteQueueRuntime,
+        progress_charge: &mut Option<SharedCharge>,
+    ) -> Option<Record> {
+        let (first_round_outcome, request) = entry.candidate?;
+        let Some(Body::Inserts(inserts)) = &request.body else {
+            return None;
+        };
+        let [insert] = inserts.requests.as_slice() else {
+            return None;
+        };
+        let table = self.tables.get(&entry.region_id.table_id())?;
+        let tracked = entry.attribution.is_tracked();
+        let (exclusive_bytes, record_bytes) =
+            charge_components(insert, header, self, tracked, runtime.max_bytes)?;
+        let info = &table.info;
+        let mut columns = Vec::with_capacity(info.meta.column_ids.len());
+        for (index, column) in info.meta.schema.column_schemas().iter().enumerate() {
+            columns.push(ColumnCompatibility {
+                column_id: info.meta.column_ids[index],
+                schema: column
+                    .clone()
+                    .with_metadata(compatibility_metadata(column)?.clone()),
+                semantic_type: semantic_type_at(&info.meta, index),
+            });
+        }
+        // All direct inserts in this call share one progress owner.
+        let shared = if tracked {
+            if progress_charge.is_none() {
+                *progress_charge = Some(Arc::new(
+                    runtime.budget.reserve(shared_progress_bytes()?).ok()?,
+                ));
+            }
+            vec![progress_charge.as_ref()?.clone()]
+        } else {
+            Vec::new()
+        };
+        Record::new(RecordInit {
+            first_peer: (*entry.peer).clone(),
+            first_round_ordinal: entry.ordinal,
+            peer_batch_slot: entry.peer_batch_slot,
+            first_round_outcome,
+            retry_hint,
+            attribution: entry.attribution,
+            request,
+            plan_meta: PlanMeta {
+                table: info.ident.clone(),
+                route_version: table.route_version,
+                columns,
+            },
+            // These are the effective policies required by whole-call preflight.
+            replay_policy: ReplayPolicy {
+                engine: info.meta.engine.clone(),
+                append_mode: false,
+                instant_ttl: false,
+                primary_key_encoding: PrimaryKeyEncoding::Dense,
+                flow_decision: FlowDecision::NonFlow,
+            },
+            retry_budget: runtime.retry_budget,
+            charge: RecordCharge::Estimated {
+                exclusive_bytes,
+                record_bytes,
+                shared,
+            },
+        })
+        .ok()
+    }
+
     fn validate(&self, prepared: &PreparedFirstRound) -> error::Result<()> {
         for attempt in prepared.attempts() {
             let entry = &attempt.entry;
@@ -240,7 +387,7 @@ impl QueueCallSnapshot {
             {
                 return Err(inconsistent_metadata(format!(
                     "prepared attempt {} does not match region {id} at table version {} and route version {}",
-                    entry.ordinal, table.table_version, table.route_version
+                    entry.ordinal, table.info.ident.version, table.route_version
                 )));
             }
         }
@@ -370,7 +517,7 @@ async fn eligible_snapshot(
         tables.insert(
             table_id,
             TablePlanSnapshot {
-                table_version: info.ident.version,
+                info: info.clone(),
                 route_version: route.version(),
                 // Only all_records_fit_individually can exclude the call on size. Finish every
                 // table's route checks even if an earlier estimate is unknown.
@@ -555,6 +702,38 @@ fn header_bytes(header: Option<&RegionRequestHeader>) -> Option<u64> {
     total.try_into().ok()
 }
 
+// Split charges by lifetime. Admission adds the fixed allowances separately.
+fn charge_components(
+    insert: &RegionInsertRequest,
+    header: u64,
+    snapshot: &QueueCallSnapshot,
+    has_progress: bool,
+    max_bytes: u64,
+) -> Option<(u64, u64)> {
+    let id = RegionId::from_u64(insert.region_id);
+    let table = snapshot.tables.get(&id.table_id())?;
+    let peer = &table.regions.get(&id)?.leader_peer;
+    // split_request retains a one-element insert vector in Arc<RegionRequest>.
+    // WriteAttribution::new creates exactly one span per direct insert.
+    let guard = if has_progress {
+        size_of::<SharedCharge>()
+    } else {
+        0
+    };
+    let payload = size_of::<RegionRequest>()
+        .checked_add(2 * size_of::<usize>())?
+        .checked_add(size_of::<RegionInsertRequest>())?
+        .checked_add(guard)?;
+    let metadata = size_of::<(usize, Option<Arc<WriteProgress>>)>()
+        .checked_add(guard)?
+        .checked_add(peer.addr.capacity())?;
+    let payload = header.checked_add(u64::try_from(payload).ok()?)?;
+    let record = table
+        .metadata_bytes?
+        .checked_add(u64::try_from(metadata).ok()?)?;
+    Some((add_rows(insert.rows.as_ref()?, payload, max_bytes)?, record))
+}
+
 // A record that exceeds the limit or cannot be measured excludes the whole call.
 fn retained_bytes(
     insert: &RegionInsertRequest,
@@ -563,42 +742,25 @@ fn retained_bytes(
     has_progress: bool,
     max_bytes: u64,
 ) -> Option<u64> {
-    let id = RegionId::from_u64(insert.region_id);
-    let table = snapshot.tables.get(&id.table_id())?;
-    let peer = &table.regions.get(&id)?.leader_peer;
-    // split_request retains a one-element insert vector in Arc<RegionRequest>.
-    // WriteAttribution::new creates exactly one span per direct insert.
-    let fixed = size_of::<RegionRequest>()
-        .checked_add(2 * size_of::<usize>())?
-        .checked_add(size_of::<RegionInsertRequest>())?
-        .checked_add(size_of::<(usize, Option<Arc<WriteProgress>>)>())?
-        .checked_add(peer.addr.capacity())?;
-    let mut bytes = header
-        .checked_add(u64::try_from(fixed).ok()?)?
-        .checked_add(table.metadata_bytes?)?
+    let (payload, record) = charge_components(insert, header, snapshot, has_progress, max_bytes)?;
+    let mut bytes = payload
+        .checked_add(record)?
         .checked_add(REQUEST_HANDLE_ALLOWANCE)?
         .checked_add(RECORD_STATE_ALLOWANCE)?
         .checked_add(COMPLETION_STATE_ALLOWANCE)?;
     if has_progress {
-        // Each record must fit alone, including one shared allocation and
-        // both the record and retained-request guard vector buffers.
-        bytes = bytes
-            .checked_add(shared_progress_bytes()?)?
-            .checked_add(u64::try_from(2 * size_of::<SharedCharge>()).ok()?)?;
+        bytes = bytes.checked_add(shared_progress_bytes()?)?;
     }
-    add_rows(insert.rows.as_ref()?, bytes, max_bytes)
+    (bytes <= max_bytes).then_some(bytes)
 }
 
 fn all_records_fit_individually(
     inserts: &[RegionInsertRequest],
-    header_bytes: Option<u64>,
+    header: u64,
     snapshot: &QueueCallSnapshot,
     has_progress: bool,
     max_bytes: u64,
 ) -> bool {
-    let Some(header) = header_bytes else {
-        return false;
-    };
     inserts
         .iter()
         .all(|insert| retained_bytes(insert, header, snapshot, has_progress, max_bytes).is_some())

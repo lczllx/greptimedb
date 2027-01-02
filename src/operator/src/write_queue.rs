@@ -180,10 +180,15 @@ mod settlement;
 mod state;
 
 pub(crate) use self::admission::{
-    COMPLETION_STATE_ALLOWANCE, RECORD_STATE_ALLOWANCE, REQUEST_HANDLE_ALLOWANCE,
+    Admission, AdmittedRecord, COMPLETION_STATE_ALLOWANCE, RECORD_STATE_ALLOWANCE,
+    REQUEST_HANDLE_ALLOWANCE,
 };
-pub(crate) use self::ledger::ChargeGuard;
-pub(crate) use self::record::{ColumnCompatibility, FirstRoundOutcome, SharedCharge};
+pub(crate) use self::ledger::{ChargeGuard, MemoryBudget};
+pub(crate) use self::record::{
+    ColumnCompatibility, FirstRoundOutcome, FlowDecision, PlanMeta, Record, RecordCharge,
+    RecordInit, ReplayPolicy, SharedCharge,
+};
+pub(crate) use self::state::QueueState;
 
 #[cfg(test)]
 pub(crate) mod tests;
